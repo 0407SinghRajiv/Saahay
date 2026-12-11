@@ -25,9 +25,9 @@ import {
 } from './safeZoneService';
 
 
-// API base: relative path leverages Vite proxy, with fallback to local port 8000
+// API base: uses VITE_API_BASE_URL when set (e.g. Render backend), otherwise relative path for Vite proxy
 const API = axios.create({
-  baseURL: '',
+  baseURL: import.meta.env.VITE_API_BASE_URL || '',
   timeout: 6000
 });
 
