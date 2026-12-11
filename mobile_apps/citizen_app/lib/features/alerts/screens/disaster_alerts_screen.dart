@@ -1,0 +1,289 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../../core/theme/app_colors.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/responsive_utils.dart';
+import '../../../models/alert_model.dart';
+import '../../../providers/citizen_app_provider.dart';
+import '../../../widgets/status_badge.dart';
+
+/// Disaster Alerts list for the SAHAAY Citizen App.
+class DisasterAlertsScreen extends StatefulWidget {
+  const DisasterAlertsScreen({super.key, this.embedded = false});
+
+  final bool embedded;
+
+  @override
+  State<DisasterAlertsScreen> createState() => _DisasterAlertsScreenState();
+}
+
+class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
+  AlertSeverity? _selectedFilter;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.read<CitizenAppProvider>().markAlertsAsRead();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<CitizenAppProvider>();
+    final allAlerts = provider.alerts;
+    final filteredAlerts = _selectedFilter == null
+        ? allAlerts
+        : allAlerts.where((a) => a.severity == _selectedFilter).toList();
+
+    return Scaffold(
+      appBar: AppBar(
+        automaticallyImplyLeading: !widget.embedded,
+        title: const Text('Disaster Alerts'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh alerts',
+            onPressed: () => provider.loadAlerts(
+              provider.selectedTaluka,
+              force: true,
+            ),
+            icon: const Icon(
+              Icons.refresh_rounded,
+              size: 20,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: ResponsiveUtils.pagePadding(context),
+          child: ResponsiveContentContainer(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      FilterChip(
+                        label: Text('All (${allAlerts.length})'),
+                        selected: _selectedFilter == null,
+                        onSelected: (_) => setState(() => _selectedFilter = null),
+                      ),
+                      const SizedBox(width: 8),
+                      FilterChip(
+                        label: const Text('Critical'),
+                        selected: _selectedFilter == AlertSeverity.critical,
+                        onSelected: (_) => setState(
+                          () => _selectedFilter = AlertSeverity.critical,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilterChip(
+                        label: const Text('Warning'),
+                        selected: _selectedFilter == AlertSeverity.warning,
+                        onSelected: (_) => setState(
+                          () => _selectedFilter = AlertSeverity.warning,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilterChip(
+                        label: const Text('Advisory'),
+                        selected: _selectedFilter == AlertSeverity.advisory,
+                        onSelected: (_) => setState(
+                          () => _selectedFilter = AlertSeverity.advisory,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                if (provider.alertsState == DataLoadState.loading &&
+                    allAlerts.isEmpty)
+                  const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                  )
+                else if (provider.alertsState == DataLoadState.error &&
+                    allAlerts.isEmpty)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        children: [
+                          const Icon(
+                            Icons.cloud_off_outlined,
+                            size: 28,
+                            color: AppColors.textMuted,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            provider.alertsError ??
+                                'Unable to load alerts from server.',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton(
+                            onPressed: () => provider.loadAlerts(
+                              provider.selectedTaluka,
+                              force: true,
+                            ),
+                            child: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else if (filteredAlerts.isEmpty)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        children: [
+                          const Icon(
+                            Icons.notifications_none_rounded,
+                            size: 28,
+                            color: AppColors.textMuted,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _selectedFilter == null
+                                ? 'No active alerts in your area.'
+                                : 'No alerts matching this severity filter',
+                            textAlign: TextAlign.center,
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else
+                  ...filteredAlerts.map((alert) => _AlertCard(alert: alert)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AlertCard extends StatelessWidget {
+  const _AlertCard({required this.alert});
+
+  final DisasterAlert alert;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, color, softColor) = switch (alert.severity) {
+      AlertSeverity.critical => (
+          'Critical',
+          AppColors.emergencyRed,
+          AppColors.emergencyRedSoft,
+        ),
+      AlertSeverity.warning => (
+          'Warning',
+          AppColors.warningOrange,
+          AppColors.warningOrangeSoft,
+        ),
+      AlertSeverity.advisory => (
+          'Advisory',
+          AppColors.primaryBlue,
+          AppColors.primaryBlueSoft,
+        ),
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    StatusBadge(
+                      label: label,
+                      color: color,
+                      backgroundColor: softColor,
+                      showDot: true,
+                    ),
+                    Text(
+                      alert.issuedAtLabel,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: AppColors.textMuted,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                alert.title,
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: AppColors.primaryNavy,
+                    ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${alert.taluka} • ${alert.basin}',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppColors.primaryBlue,
+                      fontWeight: FontWeight.w500,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                alert.description,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.shield_outlined,
+                      size: 16,
+                      color: AppColors.textSecondary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        alert.guidance,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppColors.primaryNavy,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

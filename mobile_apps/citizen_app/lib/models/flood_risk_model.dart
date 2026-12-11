@@ -1,0 +1,256 @@
+/// Four-tier flood risk classification aligned with backend GloFAS & ML outputs.
+enum FloodRiskLevel {
+  low,
+  moderate,
+  high,
+  critical;
+
+  String get label => switch (this) {
+        FloodRiskLevel.low => 'Low',
+        FloodRiskLevel.moderate => 'Moderate',
+        FloodRiskLevel.high => 'High',
+        FloodRiskLevel.critical => 'Critical',
+      };
+}
+
+/// Daily river discharge point from `GET /river-telemetry/{taluka}`.
+class RiverForecastDay {
+  const RiverForecastDay({
+    required this.date,
+    required this.dischargeMaxM3s,
+    required this.dischargeMeanM3s,
+    required this.status,
+    required this.isPeak,
+  });
+
+  final String date;
+  final double dischargeMaxM3s;
+  final double dischargeMeanM3s;
+  final String status;
+  final bool isPeak;
+
+  factory RiverForecastDay.fromJson(Map<String, dynamic> json) {
+    return RiverForecastDay(
+      date: (json['date'] ?? '').toString(),
+      dischargeMaxM3s: _toDouble(json['discharge_max_m3s']),
+      dischargeMeanM3s: _toDouble(json['discharge_mean_m3s']),
+      status: (json['status'] ?? 'NORMAL').toString(),
+      isPeak: json['is_peak'] == true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'date': date,
+        'discharge_max_m3s': dischargeMaxM3s,
+        'discharge_mean_m3s': dischargeMeanM3s,
+        'status': status,
+        'is_peak': isPeak,
+      };
+}
+
+/// ECMWF GloFAS river discharge telemetry from `GET /river-telemetry/{taluka}`.
+class RiverTelemetry {
+  const RiverTelemetry({
+    required this.taluka,
+    required this.riverBasin,
+    required this.description,
+    required this.currentPeakDischargeM3s,
+    required this.currentLitersPerSec,
+    required this.currentStatus,
+    required this.maxRiskLevel,
+    required this.warningThresholdM3s,
+    required this.dangerThresholdM3s,
+    required this.dangerPercentage,
+    required this.provider,
+    required this.lastUpdated,
+    this.normalFlowLabel = '',
+    this.peakForecastDischargeM3s = 0,
+    this.peakForecastDate = '',
+    this.forecast7Days = const [],
+  });
+
+  final String taluka;
+  final String riverBasin;
+  final String description;
+  final double currentPeakDischargeM3s;
+  final int currentLitersPerSec;
+  final String currentStatus; // NORMAL | WARNING | DANGER
+  final String maxRiskLevel;
+  final double warningThresholdM3s;
+  final double dangerThresholdM3s;
+  final double dangerPercentage;
+  final String provider;
+  final DateTime lastUpdated;
+  final String normalFlowLabel;
+  final double peakForecastDischargeM3s;
+  final String peakForecastDate;
+  final List<RiverForecastDay> forecast7Days;
+
+  factory RiverTelemetry.fromJson(Map<String, dynamic> json) {
+    final rawForecast = (json['forecast_7days'] as List<dynamic>?) ?? const [];
+    final parsedUpdated = DateTime.tryParse(
+          (json['last_updated'] ?? '').toString(),
+        ) ??
+        DateTime.now();
+
+    return RiverTelemetry(
+      taluka: (json['taluka'] ?? '').toString(),
+      riverBasin: (json['river_basin'] ?? '').toString(),
+      description: (json['description'] ?? '').toString(),
+      currentPeakDischargeM3s: _toDouble(json['current_peak_discharge']),
+      currentLitersPerSec: _toInt(json['current_liters_per_sec']),
+      currentStatus: (json['current_status'] ?? 'NORMAL').toString().toUpperCase(),
+      maxRiskLevel: (json['max_risk_level'] ?? 'NORMAL').toString().toUpperCase(),
+      warningThresholdM3s: _toDouble(json['warning_threshold_m3s'], fallback: 45),
+      dangerThresholdM3s: _toDouble(json['danger_threshold_m3s'], fallback: 100),
+      dangerPercentage: _toDouble(json['danger_percentage']),
+      provider: (json['provider'] ?? 'ECMWF GloFAS').toString(),
+      lastUpdated: parsedUpdated,
+      normalFlowLabel: (json['normal_flow'] ?? '').toString(),
+      peakForecastDischargeM3s: _toDouble(json['peak_forecast_discharge']),
+      peakForecastDate: (json['peak_forecast_date'] ?? '').toString(),
+      forecast7Days: rawForecast
+          .whereType<Map<String, dynamic>>()
+          .map(RiverForecastDay.fromJson)
+          .toList(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'taluka': taluka,
+        'river_basin': riverBasin,
+        'description': description,
+        'current_peak_discharge': currentPeakDischargeM3s,
+        'current_liters_per_sec': currentLitersPerSec,
+        'current_status': currentStatus,
+        'max_risk_level': maxRiskLevel,
+        'warning_threshold_m3s': warningThresholdM3s,
+        'danger_threshold_m3s': dangerThresholdM3s,
+        'danger_percentage': dangerPercentage,
+        'provider': provider,
+        'last_updated': lastUpdated.toIso8601String(),
+        'normal_flow': normalFlowLabel,
+        'peak_forecast_discharge': peakForecastDischargeM3s,
+        'peak_forecast_date': peakForecastDate,
+        'forecast_7days': forecast7Days.map((e) => e.toJson()).toList(),
+      };
+}
+
+/// Random Forest flood probability result from `POST /predict`.
+class MlFloodPrediction {
+  const MlFloodPrediction({
+    required this.taluka,
+    required this.riskLevel,
+    required this.probability,
+  });
+
+  final String taluka;
+  final String riskLevel; // Low | Medium | High
+  final double probability;
+
+  factory MlFloodPrediction.fromJson(Map<String, dynamic> json) {
+    return MlFloodPrediction(
+      taluka: (json['taluka'] ?? '').toString(),
+      riskLevel: (json['risk_level'] ?? 'Low').toString(),
+      probability: _toDouble(json['probability']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'taluka': taluka,
+        'risk_level': riskLevel,
+        'probability': probability,
+      };
+}
+
+/// Combined backend flood-risk snapshot (GloFAS river telemetry + ML prediction).
+class CombinedFloodRisk {
+  const CombinedFloodRisk({
+    this.riverTelemetry,
+    this.mlPrediction,
+    required this.fetchedAt,
+    this.isCached = false,
+  });
+
+  final RiverTelemetry? riverTelemetry;
+  final MlFloodPrediction? mlPrediction;
+  final DateTime fetchedAt;
+  final bool isCached;
+
+  bool get hasAnyData => riverTelemetry != null || mlPrediction != null;
+
+  /// Maps exact backend status strings directly to [FloodRiskLevel]
+  /// without arbitrary frontend heuristics.
+  FloodRiskLevel get resolvedRiskLevel {
+    final riverStatus = riverTelemetry?.currentStatus ?? '';
+    final mlLevel = (mlPrediction?.riskLevel ?? '').toLowerCase();
+
+    if (riverStatus == 'DANGER') return FloodRiskLevel.critical;
+    if (mlLevel == 'high' || mlLevel == 'critical') {
+      return mlLevel == 'critical'
+          ? FloodRiskLevel.critical
+          : FloodRiskLevel.high;
+    }
+    if (riverStatus == 'WARNING' || mlLevel == 'medium' || mlLevel == 'moderate') {
+      return FloodRiskLevel.moderate;
+    }
+    return FloodRiskLevel.low;
+  }
+
+  String get statusSummary {
+    return switch (resolvedRiskLevel) {
+      FloodRiskLevel.low => 'River flow within normal thresholds',
+      FloodRiskLevel.moderate => 'Elevated river level or moderate flood watch',
+      FloodRiskLevel.high => 'High flood likelihood in catchment',
+      FloodRiskLevel.critical => 'Danger threshold exceeded in river basin',
+    };
+  }
+
+  CombinedFloodRisk copyWith({bool? isCached}) {
+    return CombinedFloodRisk(
+      riverTelemetry: riverTelemetry,
+      mlPrediction: mlPrediction,
+      fetchedAt: fetchedAt,
+      isCached: isCached ?? this.isCached,
+    );
+  }
+
+  factory CombinedFloodRisk.fromJson(
+    Map<String, dynamic> json, {
+    bool isCached = false,
+  }) {
+    return CombinedFloodRisk(
+      riverTelemetry: json['river_telemetry'] is Map<String, dynamic>
+          ? RiverTelemetry.fromJson(
+              json['river_telemetry'] as Map<String, dynamic>,
+            )
+          : null,
+      mlPrediction: json['ml_prediction'] is Map<String, dynamic>
+          ? MlFloodPrediction.fromJson(
+              json['ml_prediction'] as Map<String, dynamic>,
+            )
+          : null,
+      fetchedAt: DateTime.tryParse((json['fetched_at'] ?? '').toString()) ??
+          DateTime.now(),
+      isCached: isCached,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (riverTelemetry != null)
+          'river_telemetry': riverTelemetry!.toJson(),
+        if (mlPrediction != null) 'ml_prediction': mlPrediction!.toJson(),
+        'fetched_at': fetchedAt.toIso8601String(),
+      };
+}
+
+double _toDouble(dynamic value, {double fallback = 0.0}) {
+  if (value is num) return value.toDouble();
+  return double.tryParse(value?.toString() ?? '') ?? fallback;
+}
+
+int _toInt(dynamic value) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  return int.tryParse(value?.toString() ?? '') ?? 0;
+}
