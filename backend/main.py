@@ -1,12 +1,19 @@
 import asyncio
+import sys
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
 
 from ml_service import TALUKAS, ml_service
 from river_flood_service import (
@@ -22,10 +29,33 @@ from sms_service import (
     TWILIO_PHONE_NUMBER
 )
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warms up the Open-Meteo cache after boot without blocking port binding or health checks."""
+    async def _warm():
+        try:
+            await asyncio.sleep(1.5)
+            print("Warming up Open-Meteo cache for all 9 talukas...")
+            await fetch_all_talukas_batch()
+            print("Cache warmup complete! Prediction latency is now sub-millisecond.")
+        except asyncio.CancelledError:
+            pass
+        except Exception as err:
+            print(f"Startup warmup notice: {err}")
+
+    warmup_task = asyncio.create_task(_warm())
+    try:
+        yield
+    finally:
+        warmup_task.cancel()
+        await http_client.aclose()
+
+
 app = FastAPI(
     title="Sahaay API",
     description="High-Performance Flood Risk Prediction & Disaster Management API for Ratnagiri District",
-    version="2.0.0"
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
 # Enable CORS for local React dev servers
@@ -505,19 +535,10 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
     else:
         raise HTTPException(status_code=502, detail="Failed to fetch batch weather from Open-Meteo API")
 
-@app.on_event("startup")
-async def startup_warmup():
-    """Warms up the cache for all 9 talukas on server start so initial user visits are sub-second (< 50ms)."""
-    async def _warm():
-        try:
-            print("Warming up Open-Meteo cache for all 9 talukas...")
-            await fetch_all_talukas_batch()
-            print("Cache warmup complete! Prediction latency is now sub-millisecond.")
-        except Exception as err:
-            print(f"Startup warmup notice: {err}")
-    asyncio.create_task(_warm())
+# Startup warmup runs via FastAPI lifespan so port binding and health checks stay non-blocking.
 
 @app.get("/")
+@app.get("/health")
 def read_root():
     return {"message": "Sahaay Flood Risk Prediction API operational", "status": "online"}
 
