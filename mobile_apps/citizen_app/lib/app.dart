@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'core/camera/camera_capture_service.dart';
 import 'core/constants/app_constants.dart';
 import 'core/constants/app_routes.dart';
 import 'core/routing/auth_route_guard.dart';
@@ -20,10 +23,13 @@ import 'features/authentication/presentation/screens/login_screen.dart';
 import 'features/authentication/presentation/screens/register_screen.dart';
 import 'features/authentication/presentation/screens/splash_screen.dart';
 import 'features/dashboard/screens/citizen_shell_screen.dart';
+import 'features/incidents/data/repositories/incident_repository.dart';
 import 'features/incidents/screens/report_incident_screen.dart';
+import 'features/lost_found/data/repositories/lost_found_repository.dart';
 import 'features/lost_found/screens/lost_found_screen.dart';
 import 'features/map/screens/disaster_map_screen.dart';
 import 'features/profile/screens/user_profile_screen.dart';
+import 'features/safe_zones/data/safe_zone_repository.dart';
 import 'features/safe_zones/screens/nearby_safe_zones_screen.dart';
 import 'features/safety_tips/screens/safety_tips_screen.dart';
 import 'features/sos/screens/sos_emergency_screen.dart';
@@ -40,9 +46,13 @@ class SahaayCitizenApp extends StatelessWidget {
     this.apiService,
     this.locationService,
     this.cacheService,
+    this.safeZoneRepository,
+    this.incidentRepository,
+    this.lostFoundRepository,
+    this.cameraService,
     this.clock,
     this.enableDashboardAutoInit = true,
-    this.initialRoute = AppRoutes.splash,
+    this.initialRoute = AppRoutes.home,
     this.autoNavigateSplash = true,
     this.initialAuthenticatedUser,
     this.initialAuthStatus,
@@ -52,6 +62,10 @@ class SahaayCitizenApp extends StatelessWidget {
   final SahaayApiService? apiService;
   final LocationService? locationService;
   final DashboardCacheService? cacheService;
+  final SafeZoneRepository? safeZoneRepository;
+  final IncidentRepository? incidentRepository;
+  final LostFoundRepository? lostFoundRepository;
+  final CameraCaptureService? cameraService;
   final DateTime Function()? clock;
   final bool enableDashboardAutoInit;
   final String initialRoute;
@@ -90,6 +104,10 @@ class SahaayCitizenApp extends StatelessWidget {
             apiService: apiService,
             locationService: locationService,
             cacheService: cacheService,
+            safeZoneRepository: safeZoneRepository,
+            incidentRepository: incidentRepository,
+            lostFoundRepository: lostFoundRepository,
+            cameraService: cameraService,
             enableAutoInit: enableDashboardAutoInit,
             initialLoggedIn: resolvedStatus == AuthStatus.authenticated ||
                 resolvedStatus == AuthStatus.networkUnavailable,
@@ -100,6 +118,10 @@ class SahaayCitizenApp extends StatelessWidget {
                   apiService: apiService,
                   locationService: locationService,
                   cacheService: cacheService,
+                  safeZoneRepository: safeZoneRepository,
+                  incidentRepository: incidentRepository,
+                  lostFoundRepository: lostFoundRepository,
+                  cameraService: cameraService,
                   enableAutoInit: enableDashboardAutoInit,
                 );
             target.syncAuthenticatedUser(auth.currentUser);
@@ -113,6 +135,11 @@ class SahaayCitizenApp extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           theme: AppTheme.lightTheme,
           initialRoute: initialRoute,
+          onGenerateInitialRoutes: (String initialRouteName) {
+            return <Route<dynamic>>[
+              _onGenerateRoute(RouteSettings(name: initialRouteName)),
+            ];
+          },
           onGenerateRoute: _onGenerateRoute,
         ),
       ),
@@ -120,7 +147,7 @@ class SahaayCitizenApp extends StatelessWidget {
   }
 
   Route<dynamic> _onGenerateRoute(RouteSettings settings) {
-    final routeName = settings.name ?? AppRoutes.splash;
+    final routeName = settings.name ?? AppRoutes.home;
 
     Widget page;
     switch (routeName) {
@@ -228,6 +255,13 @@ class _AuthLifecycleWatcherState extends State<_AuthLifecycleWatcher> {
   @override
   void initState() {
     super.initState();
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      final auth = context.read<AuthProvider>();
+      if (!auth.isInitialized) {
+        auth.initializeSession();
+      }
+    });
     _lifecycleListener = AppLifecycleListener(
       onResume: () {
         if (!mounted) return;

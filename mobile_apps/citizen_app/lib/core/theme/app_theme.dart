@@ -14,7 +14,9 @@ abstract final class AppTheme {
   static const double radiusInner = 12;
   static const double radiusTag = 6;
 
-  static ThemeData get lightTheme {
+  static final ThemeData lightTheme = _buildLightTheme();
+
+  static ThemeData _buildLightTheme() {
     final baseTextTheme = GoogleFonts.interTextTheme();
     final headingBase = GoogleFonts.plusJakartaSans(
       color: AppColors.textPrimary,

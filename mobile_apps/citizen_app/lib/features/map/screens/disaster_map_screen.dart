@@ -1,15 +1,21 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/geo_utils.dart';
 import '../../../core/utils/responsive_utils.dart';
+import '../../../models/safe_zone_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
 
-/// District-wide Ratnagiri risk & river basin explorer powered by `/all-talukas`.
+/// District-wide Ratnagiri risk, shelter map, and river basin explorer
+/// powered by `flutter_map`, Supabase `public.safe_zones`, and `/all-talukas`.
 class DisasterMapScreen extends StatefulWidget {
   const DisasterMapScreen({super.key, this.embedded = false});
 
@@ -20,14 +26,21 @@ class DisasterMapScreen extends StatefulWidget {
 }
 
 class _DisasterMapScreenState extends State<DisasterMapScreen> {
+  final MapController _mapController = MapController();
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final provider = context.read<CitizenAppProvider>();
-      if (provider.mapOverviewState == DataLoadState.idle) {
+      if (provider.mapOverviewState == DataLoadState.idle &&
+          provider.enableAutoInit) {
         provider.loadMapOverview();
+      }
+      if (provider.sheltersState == DataLoadState.idle &&
+          provider.enableAutoInit) {
+        provider.loadShelters();
       }
     });
   }
@@ -44,11 +57,133 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     };
   }
 
+  Future<void> _openDirections(BuildContext context, SafeZone zone) async {
+    final uri = Uri.parse(
+      'https://www.google.com/maps/dir/?api=1&destination=${zone.latitude},${zone.longitude}',
+    );
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Coordinates: ${zone.latitude.toStringAsFixed(4)}, ${zone.longitude.toStringAsFixed(4)}',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _callShelter(BuildContext context, String phone) async {
+    final cleaned = phone.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (cleaned.isEmpty) return;
+    await launchUrl(Uri(scheme: 'tel', path: cleaned));
+  }
+
+  void _showShelterSheet(BuildContext context, SafeZone zone) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      zone.name,
+                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                            color: AppColors.primaryNavy,
+                          ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              Text(
+                '${zone.zoneType} • ${zone.taluka}'
+                '${zone.address.isNotEmpty ? ' • ${zone.address}' : ''}',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  StatusBadge(
+                    label: '${zone.availableBeds}/${zone.totalCapacity} beds open',
+                    color: zone.isFull
+                        ? AppColors.emergencyRed
+                        : AppColors.safeGreen,
+                    backgroundColor: zone.isFull
+                        ? AppColors.emergencyRedSoft
+                        : AppColors.safeGreenSoft,
+                    showDot: true,
+                  ),
+                  if (zone.distanceKm != null)
+                    StatusBadge(
+                      label: '${zone.distanceKm!.toStringAsFixed(1)} km away',
+                      color: AppColors.primaryBlue,
+                      backgroundColor: AppColors.primaryBlueSoft,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Coordinates: ${zone.latitude.toStringAsFixed(4)}°N, ${zone.longitude.toStringAsFixed(4)}°E',
+                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                      color: AppColors.textMuted,
+                    ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  if (zone.contactNumber.isNotEmpty) ...[
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _callShelter(context, zone.contactNumber),
+                        icon: const Icon(Icons.phone_outlined, size: 18),
+                        label: const Text('Call'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => _openDirections(context, zone),
+                      icon: const Icon(Icons.directions_outlined, size: 18),
+                      label: const Text('Directions'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  bool get _isWidgetTest =>
+      WidgetsBinding.instance.runtimeType.toString().contains('Test');
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
     final selected = GeoUtils.findTaluka(provider.selectedTaluka);
     final overviews = provider.talukaOverviews;
+    final shelters = provider.safeZones;
+    final userLat = provider.currentLat;
+    final userLng = provider.currentLong;
+
+    final mapCenter = (userLat != null && userLng != null)
+        ? LatLng(userLat, userLng)
+        : LatLng(selected.lat, selected.long);
 
     return Scaffold(
       appBar: AppBar(
@@ -56,8 +191,11 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
         title: const Text('Disaster Map'),
         actions: [
           IconButton(
-            tooltip: 'Refresh District Telemetry',
-            onPressed: () => provider.loadMapOverview(force: true),
+            tooltip: 'Refresh District Telemetry & Shelters',
+            onPressed: () {
+              provider.loadMapOverview(force: true);
+              provider.loadShelters(force: true);
+            },
             icon: const Icon(
               Icons.refresh_rounded,
               size: 20,
@@ -68,7 +206,12 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
       ),
       body: SafeArea(
         child: RefreshIndicator(
-          onRefresh: () => provider.loadMapOverview(force: true),
+          onRefresh: () async {
+            await Future.wait([
+              provider.loadMapOverview(force: true),
+              provider.loadShelters(force: true),
+            ]);
+          },
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: ResponsiveUtils.pagePadding(context),
@@ -77,86 +220,186 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
+                    clipBehavior: Clip.antiAlias,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          height: 270,
+                          child: Stack(
                             children: [
-                              Container(
-                                width: 40,
-                                height: 40,
-                                decoration: BoxDecoration(
-                                  color: AppColors.primaryBlueSoft,
-                                  borderRadius: BorderRadius.circular(
-                                    AppTheme.radiusControl,
+                              FlutterMap(
+                                mapController: _mapController,
+                                options: MapOptions(
+                                  initialCenter: mapCenter,
+                                  initialZoom: 10.0,
+                                ),
+                                children: [
+                                  TileLayer(
+                                    urlTemplate:
+                                        'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                                    userAgentPackageName:
+                                        'com.sahaay.citizen.sahaay_citizen',
+                                    tileProvider: _isWidgetTest
+                                        ? _BlankTestTileProvider()
+                                        : NetworkTileProvider(),
+                                    evictErrorTileStrategy:
+                                        EvictErrorTileStrategy.none,
+                                  ),
+                                  MarkerLayer(
+                                    markers: [
+                                      ...GeoUtils.talukas.map((t) {
+                                        final risk =
+                                            overviews[t.name]?.risk.riskLevel ??
+                                                'Low';
+                                        final (pinColor, _) = _riskColors(risk);
+                                        return Marker(
+                                          point: LatLng(t.lat, t.long),
+                                          width: 36,
+                                          height: 36,
+                                          child: Tooltip(
+                                            message: '${t.name} ($risk Risk)',
+                                            child: GestureDetector(
+                                              onTap: () => provider
+                                                  .setSelectedTaluka(t.name),
+                                              child: Icon(
+                                                Icons.location_on_rounded,
+                                                color: pinColor,
+                                                size: 30,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }),
+                                      ...shelters.map((zone) {
+                                        final pinColor = zone.isFull
+                                            ? AppColors.emergencyRed
+                                            : (zone.isTemporarilyUnavailable
+                                                ? AppColors.warningOrange
+                                                : AppColors.safeGreen);
+                                        return Marker(
+                                          point: LatLng(
+                                            zone.latitude,
+                                            zone.longitude,
+                                          ),
+                                          width: 38,
+                                          height: 38,
+                                          child: Tooltip(
+                                            message: zone.name,
+                                            child: GestureDetector(
+                                              onTap: () => _showShelterSheet(
+                                                context,
+                                                zone,
+                                              ),
+                                              child: Container(
+                                                decoration: BoxDecoration(
+                                                  color: pinColor,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 2,
+                                                  ),
+                                                ),
+                                                child: const Icon(
+                                                  Icons.shield_rounded,
+                                                  color: Colors.white,
+                                                  size: 18,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }),
+                                      if (userLat != null && userLng != null)
+                                        Marker(
+                                          point: LatLng(userLat, userLng),
+                                          width: 34,
+                                          height: 34,
+                                          child: Container(
+                                            decoration: BoxDecoration(
+                                              color: AppColors.primaryBlue,
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: Colors.white,
+                                                width: 2.5,
+                                              ),
+                                            ),
+                                            child: const Icon(
+                                              Icons.my_location_rounded,
+                                              color: Colors.white,
+                                              size: 16,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                              Positioned(
+                                right: 10,
+                                bottom: 10,
+                                child: FloatingActionButton.small(
+                                  heroTag: 'center_map_btn',
+                                  onPressed: () {
+                                    _mapController.move(mapCenter, 11.5);
+                                  },
+                                  backgroundColor: AppColors.surface,
+                                  foregroundColor: AppColors.primaryNavy,
+                                  child: const Icon(
+                                    Icons.my_location_rounded,
+                                    size: 18,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.public_outlined,
-                                  size: 20,
-                                  color: AppColors.primaryBlue,
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      'Ratnagiri District • ${selected.name}',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleSmall
-                                          ?.copyWith(
-                                            color: AppColors.primaryNavy,
-                                          ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      '${selected.riverBasin} (${selected.lat.toStringAsFixed(2)}°N, ${selected.long.toStringAsFixed(2)}°E)',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            fontFeatures: const [
-                                              FontFeature.tabularFigures(),
-                                            ],
-                                          ),
-                                    ),
-                                  ],
-                                ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 16),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              OutlinedButton.icon(
-                                onPressed: () => provider.setTabIndex(3),
-                                icon: const Icon(
-                                  Icons.shield_outlined,
-                                  size: 18,
-                                ),
-                                label: Text(
-                                  'Safe Zones (${provider.safeZones.length})',
-                                ),
+                              Text(
+                                'Ratnagiri District • ${selected.name}',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleSmall
+                                    ?.copyWith(color: AppColors.primaryNavy),
                               ),
-                              FilledButton.icon(
-                                onPressed: () => provider.setTabIndex(0),
-                                icon: const Icon(
-                                  Icons.dashboard_outlined,
-                                  size: 18,
-                                ),
-                                label: const Text('Open Taluka Dashboard'),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${selected.riverBasin} • ${shelters.length} active safe zones pinned',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                              const SizedBox(height: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  OutlinedButton.icon(
+                                    onPressed: () => provider.setTabIndex(3),
+                                    icon: const Icon(
+                                      Icons.shield_outlined,
+                                      size: 18,
+                                    ),
+                                    label: Text(
+                                      'Safe Zones (${provider.safeZones.length})',
+                                    ),
+                                  ),
+                                  FilledButton.icon(
+                                    onPressed: () => provider.setTabIndex(0),
+                                    icon: const Icon(
+                                      Icons.dashboard_outlined,
+                                      size: 18,
+                                    ),
+                                    label: const Text('Open Taluka Dashboard'),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(height: 20),
@@ -222,7 +465,13 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                           ),
                         ),
                         child: InkWell(
-                          onTap: () => provider.setSelectedTaluka(taluka.name),
+                          onTap: () {
+                            provider.setSelectedTaluka(taluka.name);
+                            _mapController.move(
+                              LatLng(taluka.lat, taluka.long),
+                              11.0,
+                            );
+                          },
                           borderRadius:
                               BorderRadius.circular(AppTheme.radiusCard),
                           child: Padding(
@@ -234,7 +483,11 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      Row(
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 4,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
                                         children: [
                                           Text(
                                             taluka.name,
@@ -245,15 +498,13 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                                                   color: AppColors.primaryNavy,
                                                 ),
                                           ),
-                                          if (isCurrent) ...[
-                                            const SizedBox(width: 8),
+                                          if (isCurrent)
                                             const StatusBadge(
                                               label: 'Selected',
                                               color: AppColors.primaryBlue,
                                               backgroundColor:
                                                   AppColors.primaryBlueSoft,
                                             ),
-                                          ],
                                         ],
                                       ),
                                       const SizedBox(height: 4),
@@ -311,5 +562,23 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
         ),
       ),
     );
+  }
+}
+
+class _BlankTestTileProvider extends TileProvider {
+  _BlankTestTileProvider();
+
+  static final Uint8List _transparentPng = Uint8List.fromList(<int>[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+    0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ]);
+
+  @override
+  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
+    return MemoryImage(_transparentPng);
   }
 }

@@ -115,23 +115,29 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
                     allAlerts.isEmpty)
                   Card(
                     child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
+                      padding: const EdgeInsets.all(20),
+                      child: Row(
                         children: [
                           const Icon(
-                            Icons.cloud_off_outlined,
-                            size: 28,
-                            color: AppColors.textMuted,
+                            Icons.warning_amber_rounded,
+                            size: 20,
+                            color: AppColors.warningOrange,
                           ),
-                          const SizedBox(height: 8),
-                          Text(
-                            provider.alertsError ??
-                                'Unable to load alerts from server.',
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.bodyMedium,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              'Unable to load alerts',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodyMedium
+                                  ?.copyWith(
+                                    color: AppColors.primaryNavy,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                            ),
                           ),
-                          const SizedBox(height: 12),
-                          OutlinedButton(
+                          const SizedBox(width: 8),
+                          TextButton(
                             onPressed: () => provider.loadAlerts(
                               provider.selectedTaluka,
                               force: true,
@@ -149,14 +155,14 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
                       child: Column(
                         children: [
                           const Icon(
-                            Icons.notifications_none_rounded,
+                            Icons.check_circle_outline_rounded,
                             size: 28,
-                            color: AppColors.textMuted,
+                            color: AppColors.safeGreen,
                           ),
                           const SizedBox(height: 8),
                           Text(
                             _selectedFilter == null
-                                ? 'No active alerts in your area.'
+                                ? 'No active alerts in your area'
                                 : 'No alerts matching this severity filter',
                             textAlign: TextAlign.center,
                             style: Theme.of(context).textTheme.bodyMedium,

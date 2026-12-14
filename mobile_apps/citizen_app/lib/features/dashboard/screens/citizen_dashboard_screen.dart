@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/config/app_config.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_routes.dart';
 import '../../../core/theme/app_colors.dart';
@@ -39,9 +40,11 @@ class CitizenDashboardScreen extends StatefulWidget {
 }
 
 class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
-  @override
-  void initState() {
-    super.initState();
+  bool _dashboardBootstrapped = false;
+
+  void _bootstrapDashboardIfNeeded(AuthProvider auth) {
+    if (_dashboardBootstrapped || !auth.isAuthenticated) return;
+    _dashboardBootstrapped = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       context.read<CitizenAppProvider>().initializeDashboard();
@@ -154,10 +157,61 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
     );
   }
 
+  Future<void> _showServerConfigDialog(
+    BuildContext context,
+    CitizenAppProvider provider,
+  ) async {
+    final controller = TextEditingController(text: provider.apiBaseUrl);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('SAHAAY Server URL'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Default live backend: ${AppConfig.defaultLiveApiBaseUrl}. For local debugging, enter http://10.0.2.2:8000 (emulator) or your PC LAN IP (e.g. http://192.168.1.10:8000).',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                labelText: 'Backend Base URL',
+                hintText: AppConfig.defaultLiveApiBaseUrl,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(''),
+            child: const Text('Reset Default'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            child: const Text('Save & Retry'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (result != null && context.mounted) {
+      await provider.updateServerUrl(result.isEmpty ? null : result);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
     final auth = context.watch<AuthProvider>();
+    _bootstrapDashboardIfNeeded(auth);
     final now = (widget.clock ?? DateTime.now)();
     final greeting = greetingForTime(now);
     final userName = _resolveUserName(auth, provider);
@@ -184,11 +238,12 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                         _openNotifications(context, provider),
                     onOpenProfile: () => _openProfile(provider),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   _LocationBanner(
                     selectedTaluka: provider.selectedTaluka,
                     locationLabel: provider.locationLabel,
                     locationStatus: provider.locationStatus,
+                    isRefreshingLocation: provider.isRefreshingLocation,
                     errorMessage: provider.locationErrorMessage,
                     onRefreshLocation: () => provider.refreshLocation(
                       requestPermissionIfNeeded: true,
@@ -197,13 +252,13 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                     onOpenLocationSettings: provider.openDeviceLocationSettings,
                     onSelectTaluka: () => _showTalukaPicker(context, provider),
                   ),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 16),
                   SectionHeader(
                     title: 'Weather & Flood Watch',
                     actionLabel: provider.selectedTaluka,
                     onActionTap: () => _showTalukaPicker(context, provider),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   WeatherAndFloodSection(
                     taluka: provider.selectedTaluka,
                     weatherState: provider.weatherState,
@@ -212,6 +267,7 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                     floodRiskState: provider.floodRiskState,
                     floodRisk: provider.floodRisk,
                     floodRiskError: provider.floodRiskError,
+                    clock: widget.clock,
                     onRetryWeather: () => provider.loadWeather(
                       provider.selectedTaluka,
                       force: true,
@@ -220,8 +276,10 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                       provider.selectedTaluka,
                       force: true,
                     ),
+                    onConfigureServer: () =>
+                        _showServerConfigDialog(context, provider),
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   ActiveAlertsSection(
                     taluka: provider.selectedTaluka,
                     alertsState: provider.alertsState,
@@ -236,15 +294,26 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                     onViewAlertDetails: (alert) =>
                         _showAlertDetails(context, alert),
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   QuickActionsSection(
+                    sosDescription: provider.sosDescription,
+                    emergencyHelplines: provider.jurisdictionHelplines,
+                    helplineSubtitle: provider.isRatnagiriDistrict
+                        ? '24x7 ${provider.selectedTaluka}, District EOC & National Helplines'
+                        : '24x7 National & State Emergency Helplines',
                     onOpenSos: () =>
                         Navigator.of(context).pushNamed(AppRoutes.sos),
                     onOpenReportIncident: () => provider.setTabIndex(2),
                     onOpenSafeZones: () => provider.setTabIndex(3),
                     onOpenDisasterMap: () => provider.setTabIndex(1),
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 12),
+                  _LostFoundShortcutCard(
+                    taluka: provider.selectedTaluka,
+                    onTap: () =>
+                        Navigator.of(context).pushNamed(AppRoutes.lostFound),
+                  ),
+                  const SizedBox(height: 20),
                   SafetyTipsSection(
                     selectedCategory: provider.selectedSafetyCategory,
                     doTips: provider.safetyDoTips,
@@ -256,6 +325,69 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                 ],
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LostFoundShortcutCard extends StatelessWidget {
+  const _LostFoundShortcutCard({
+    required this.taluka,
+    required this.onTap,
+  });
+
+  final String taluka;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppTheme.radiusCard),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: AppColors.primaryBlueSoft,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+                ),
+                child: const Icon(
+                  Icons.person_search_outlined,
+                  color: AppColors.primaryBlue,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Community Lost & Found',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            color: AppColors.primaryNavy,
+                          ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Report or search lost & found items in $taluka',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(
+                Icons.chevron_right_rounded,
+                color: AppColors.textMuted,
+              ),
+            ],
           ),
         ),
       ),
@@ -313,7 +445,7 @@ class _DashboardTopHeader extends StatelessWidget {
                     ),
                 ],
               ),
-              const SizedBox(height: 2),
+              const SizedBox(height: 4),
               Text(
                 userName,
                 maxLines: 1,
@@ -425,6 +557,7 @@ class _LocationBanner extends StatelessWidget {
     required this.selectedTaluka,
     required this.locationLabel,
     required this.locationStatus,
+    required this.isRefreshingLocation,
     required this.errorMessage,
     required this.onRefreshLocation,
     required this.onOpenAppSettings,
@@ -435,6 +568,7 @@ class _LocationBanner extends StatelessWidget {
   final String selectedTaluka;
   final String? locationLabel;
   final LocationStateStatus locationStatus;
+  final bool isRefreshingLocation;
   final String? errorMessage;
   final VoidCallback onRefreshLocation;
   final VoidCallback onOpenAppSettings;
@@ -448,54 +582,63 @@ class _LocationBanner extends StatelessWidget {
         locationStatus == LocationStateStatus.serviceDisabled ||
         locationStatus == LocationStateStatus.error;
 
-    final displayPlace = (locationLabel != null && locationLabel!.isNotEmpty)
+    final hasSavedPlace = locationLabel != null && locationLabel!.isNotEmpty;
+    final displayPlace = hasSavedPlace
         ? locationLabel!
         : '$selectedTaluka, Maharashtra';
+    final isBlockingDetect =
+        locationStatus == LocationStateStatus.loading && !hasSavedPlace;
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(AppTheme.radiusControl),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                isIssue
-                    ? Icons.location_off_outlined
-                    : Icons.location_on_outlined,
-                size: 18,
-                color: isIssue
-                    ? AppColors.warningOrange
-                    : AppColors.primaryBlue,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              isIssue
+                  ? Icons.location_off_outlined
+                  : Icons.location_on_outlined,
+              size: 18,
+              color: isIssue
+                  ? AppColors.warningOrange
+                  : AppColors.primaryBlue,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                isBlockingDetect
+                    ? 'Detecting current location...'
+                    : displayPlace,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: AppColors.primaryNavy,
+                    ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  locationStatus == LocationStateStatus.loading
-                      ? 'Detecting current location...'
-                      : displayPlace,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: AppColors.primaryNavy,
-                      ),
+            ),
+            if (isBlockingDetect)
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: AppColors.primaryBlue,
                 ),
-              ),
-              if (locationStatus == LocationStateStatus.loading)
-                const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: AppColors.primaryBlue,
+              )
+            else ...[
+              if (isRefreshingLocation)
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: AppColors.primaryBlue,
+                    ),
                   ),
                 )
-              else ...[
+              else
                 IconButton(
                   tooltip: 'Refresh GPS location',
                   constraints: const BoxConstraints(
@@ -506,85 +649,99 @@ class _LocationBanner extends StatelessWidget {
                   onPressed: onRefreshLocation,
                   icon: const Icon(
                     Icons.my_location_rounded,
-                    size: 18,
+                    size: 17,
                     color: AppColors.textSecondary,
                   ),
                 ),
-                const SizedBox(width: 4),
-                TextButton(
-                  onPressed: onSelectTaluka,
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 32),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  child: const Text('Change'),
+              const SizedBox(width: 4),
+              TextButton(
+                onPressed: onSelectTaluka,
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 32),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-              ],
+                child: const Text('Change'),
+              ),
             ],
-          ),
-          if (isIssue && errorMessage != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              errorMessage!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: AppColors.textSecondary,
-                  ),
+          ],
+        ),
+        if (isIssue && errorMessage != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+              border: Border.all(color: AppColors.border),
             ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (locationStatus == LocationStateStatus.deniedForever)
-                  OutlinedButton(
-                    onPressed: onOpenAppSettings,
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(0, 34),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                Text(
+                  errorMessage!,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppColors.textSecondary,
                       ),
-                    ),
-                    child: const Text('Open Settings'),
-                  )
-                else if (locationStatus == LocationStateStatus.serviceDisabled)
-                  OutlinedButton(
-                    onPressed: onOpenLocationSettings,
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(0, 34),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (locationStatus == LocationStateStatus.deniedForever)
+                      OutlinedButton(
+                        onPressed: onOpenAppSettings,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 32),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                        ),
+                        child: const Text('Open Settings'),
+                      )
+                    else if (locationStatus ==
+                        LocationStateStatus.serviceDisabled)
+                      OutlinedButton(
+                        onPressed: onOpenLocationSettings,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 32),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                        ),
+                        child: const Text('Enable Location'),
+                      )
+                    else
+                      OutlinedButton(
+                        onPressed: onRefreshLocation,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 32),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                        ),
+                        child: const Text('Retry GPS'),
                       ),
-                    ),
-                    child: const Text('Enable Location'),
-                  )
-                else
-                  OutlinedButton(
-                    onPressed: onRefreshLocation,
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(0, 34),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
+                    TextButton(
+                      onPressed: onSelectTaluka,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
                       ),
+                      child: const Text('Select Taluka'),
                     ),
-                    child: const Text('Retry GPS'),
-                  ),
-                TextButton(
-                  onPressed: onSelectTaluka,
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 34),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                  ),
-                  child: const Text('Select Taluka'),
+                  ],
                 ),
               ],
             ),
-          ],
+          ),
         ],
-      ),
+      ],
     );
   }
 }

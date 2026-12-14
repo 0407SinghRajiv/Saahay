@@ -77,31 +77,64 @@ export const DamagePhotoAudit = ({ talukas = [] }) => {
           </div>
         ) : (
           photos.map((item) => {
-            const isVerified = item.status === 'verified';
+            const st = (item.status || 'pending_review').toLowerCase();
+            const isVerified = st === 'verified';
+            const isResolved = st === 'resolved';
+            const isInProgress = st === 'in_progress';
+            const isRejected = st === 'rejected';
+            const statusLabel = isResolved
+              ? 'RESOLVED'
+              : isInProgress
+              ? 'IN PROGRESS'
+              : isVerified
+              ? 'VERIFIED'
+              : isRejected
+              ? 'REJECTED'
+              : 'PENDING REVIEW';
+            const statusColor = isResolved || isVerified
+              ? '#16a34a'
+              : isRejected
+              ? '#dc2626'
+              : isInProgress
+              ? '#0284c7'
+              : '#d97706';
+
             return (
               <div key={item.id} style={{ background: '#ffffff', border: '1.5px solid #cbd5e1', borderRadius: '8px', overflow: 'hidden', display: 'flex', flexDirection: 'column', boxShadow: '0 2px 4px rgba(0,0,0,0.03)' }}>
-                <img
-                  src={item.photo_url}
-                  alt={item.title}
-                  style={{ width: '100%', height: '180px', objectFit: 'cover' }}
-                  onError={(e) => {
-                    e.target.src = 'https://images.unsplash.com/photo-1547683905-f686c993aae5?w=600&q=80';
-                  }}
-                />
+                {item.photo_url ? (
+                  <img
+                    src={item.photo_url}
+                    alt={item.title}
+                    style={{ width: '100%', height: '180px', objectFit: 'cover' }}
+                    onError={(e) => {
+                      e.target.src = 'https://images.unsplash.com/photo-1547683905-f686c993aae5?w=600&q=80';
+                    }}
+                  />
+                ) : (
+                  <div style={{ width: '100%', height: '140px', background: '#f8fafc', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8', fontSize: '0.78rem', fontWeight: '700' }}>
+                    No Photo Attached
+                  </div>
+                )}
 
                 <div style={{ padding: '1rem', display: 'flex', flexDirection: 'column', flex: 1, gap: '0.4rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: '800', background: item.severity === 'Severe' ? '#fee2e2' : '#fef3c7', color: item.severity === 'Severe' ? '#dc2626' : '#d97706', padding: '0.2rem 0.5rem', borderRadius: '4px' }}>
-                      {item.severity?.toUpperCase()} DAMAGE
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', fontWeight: '800', background: item.severity === 'Severe' || item.severity === 'Critical' || item.severity === 'High' ? '#fee2e2' : '#fef3c7', color: item.severity === 'Severe' || item.severity === 'Critical' || item.severity === 'High' ? '#dc2626' : '#d97706', padding: '0.2rem 0.5rem', borderRadius: '4px' }}>
+                      {item.category ? `${item.category.toUpperCase()} • ` : ''}{item.severity?.toUpperCase()}
                     </span>
 
-                    <span style={{ fontSize: '0.72rem', color: isVerified ? '#16a34a' : '#d97706', fontWeight: '800', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                      {isVerified ? <CheckCircle size={13} /> : <Clock size={13} />}
-                      {isVerified ? 'VERIFIED' : 'PENDING REVIEW'}
+                    <span style={{ fontSize: '0.72rem', color: statusColor, fontWeight: '800', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                      {isVerified || isResolved ? <CheckCircle size={13} /> : isRejected ? <X size={13} /> : <Clock size={13} />}
+                      {statusLabel}
                     </span>
                   </div>
 
-                  <h4 style={{ fontSize: '0.98rem', fontWeight: '800', color: '#0f172a', marginTop: '0.2rem' }}>
+                  {item.reference_id && (
+                    <div style={{ fontSize: '0.68rem', fontFamily: 'var(--font-mono)', color: '#64748b', fontWeight: '700' }}>
+                      Ref: {item.reference_id}
+                    </div>
+                  )}
+
+                  <h4 style={{ fontSize: '0.98rem', fontWeight: '800', color: '#0f172a', marginTop: '0.1rem' }}>
                     {item.title}
                   </h4>
 
@@ -110,7 +143,13 @@ export const DamagePhotoAudit = ({ talukas = [] }) => {
                   </p>
 
                   <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.3rem' }}>
-                    <div>Taluka: <strong style={{ color: '#0f172a' }}>{item.taluka}</strong></div>
+                    <div>Taluka: <strong style={{ color: '#0f172a' }}>{item.taluka}</strong>{item.location ? ` • ${item.location}` : ''}</div>
+                    {item.lat != null && item.long != null && (
+                      <div>
+                        GPS: <span style={{ fontFamily: 'monospace' }}>{Number(item.lat).toFixed(5)}, {Number(item.long).toFixed(5)}</span>
+                        {item.is_geo_verified ? ' ✓ Geo-Verified' : ''}
+                      </div>
+                    )}
                     <div>Submitted by: <span style={{ color: '#334155' }}>{item.submitted_by}</span></div>
                     <div>Logged: {new Date(item.timestamp).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</div>
                     {item.auditRemarks && (
@@ -120,11 +159,24 @@ export const DamagePhotoAudit = ({ talukas = [] }) => {
                     )}
                   </div>
 
-                  <div style={{ marginTop: '0.75rem', paddingTop: '0.6rem', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    {isVerified ? (
-                      <span style={{ fontSize: '0.72rem', color: '#16a34a', fontFamily: 'var(--font-mono)', fontWeight: '700' }}>
-                        ✓ Audited by: {item.verified_by || 'Disaster Cell'}
+                  <div style={{ marginTop: '0.75rem', paddingTop: '0.6rem', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    {isResolved || isRejected ? (
+                      <span style={{ fontSize: '0.72rem', color: statusColor, fontFamily: 'var(--font-mono)', fontWeight: '700' }}>
+                        {isResolved ? '✓ Resolved by: ' : '✕ Audited by: '}{item.verified_by || 'Disaster Cell'}
                       </span>
+                    ) : isVerified || isInProgress ? (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '0.4rem' }}>
+                        <span style={{ fontSize: '0.72rem', color: '#16a34a', fontFamily: 'var(--font-mono)', fontWeight: '700' }}>
+                          ✓ Audited by: {item.verified_by || 'Disaster Cell'}
+                        </span>
+                        <button
+                          onClick={() => handleVerify(item.id, 'resolved', item.severity, 'Incident resolved by field response unit')}
+                          disabled={processingId === item.id}
+                          style={{ background: '#0284c7', border: 'none', color: '#ffffff', padding: '0.35rem 0.75rem', borderRadius: '4px', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}
+                        >
+                          Mark Resolved
+                        </button>
+                      </div>
                     ) : (
                       <div style={{ display: 'flex', gap: '0.4rem', width: '100%', justifyContent: 'flex-end' }}>
                         <button

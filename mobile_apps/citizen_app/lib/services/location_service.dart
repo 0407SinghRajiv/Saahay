@@ -35,8 +35,12 @@ class LocationFetchResult {
 
 /// Abstraction over device GPS & permission checks for clean testing.
 abstract class LocationService {
+  /// Returns last known OS GPS fix without prompting or blocking, if available.
+  Future<LocationFetchResult?> getLastKnownPosition();
+
   Future<LocationFetchResult> resolveCurrentPosition({
     bool requestPermissionIfNeeded = true,
+    bool highAccuracy = false,
   });
 
   Future<bool> openAppSettings();
@@ -49,8 +53,34 @@ class GeolocatorLocationService implements LocationService {
   const GeolocatorLocationService();
 
   @override
+  Future<LocationFetchResult?> getLastKnownPosition() async {
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return null;
+
+      final permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        return null;
+      }
+
+      final last = await Geolocator.getLastKnownPosition();
+      if (last == null) return null;
+      return LocationFetchResult(
+        status: LocationStateStatus.granted,
+        latitude: last.latitude,
+        longitude: last.longitude,
+        accuracyMeters: last.accuracy,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<LocationFetchResult> resolveCurrentPosition({
     bool requestPermissionIfNeeded = true,
+    bool highAccuracy = false,
   }) async {
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
@@ -83,12 +113,27 @@ class GeolocatorLocationService implements LocationService {
         );
       }
 
-      final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 12),
-        ),
-      );
+      Position? position;
+      try {
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: LocationSettings(
+            accuracy:
+                highAccuracy ? LocationAccuracy.high : LocationAccuracy.medium,
+            timeLimit: Duration(seconds: highAccuracy ? 12 : 6),
+          ),
+        );
+      } catch (_) {
+        if (!highAccuracy) {
+          position = await Geolocator.getLastKnownPosition();
+        }
+      }
+
+      if (position == null) {
+        return const LocationFetchResult(
+          status: LocationStateStatus.error,
+          errorMessage: 'Unable to acquire GPS signal right now.',
+        );
+      }
 
       return LocationFetchResult(
         status: LocationStateStatus.granted,

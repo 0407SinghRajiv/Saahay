@@ -20,7 +20,12 @@ class SecureSupabaseLocalStorage extends LocalStorage {
   Future<void> initialize() async {}
 
   @override
-  Future<bool> hasAccessToken() => secureStorage.containsKey(persistSessionKey);
+  Future<bool> hasAccessToken() async {
+    // Read once so the in-memory vault cache is warmed for the immediate
+    // accessToken() call that follows in SupabaseAuth.initialize().
+    final token = await secureStorage.read(persistSessionKey);
+    return token != null && token.isNotEmpty;
+  }
 
   @override
   Future<String?> accessToken() => secureStorage.read(persistSessionKey);

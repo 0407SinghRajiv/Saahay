@@ -18,11 +18,13 @@ class ReverseGeocodeResult {
     required this.displayLabel,
     required this.resolvedTaluka,
     this.distanceKm,
+    this.isRatnagiriDistrict = true,
   });
 
   final String displayLabel;
   final String resolvedTaluka;
   final double? distanceKm;
+  final bool isRatnagiriDistrict;
 }
 
 /// Summary for one taluka returned by `GET /all-talukas`.
@@ -40,10 +42,15 @@ class TalukaOverview {
 
 /// Exception raised when a SAHAAY backend call fails or times out.
 class SahaayApiException implements Exception {
-  const SahaayApiException(this.message, {this.isNetworkError = false});
+  const SahaayApiException(
+    this.message, {
+    this.isNetworkError = false,
+    this.statusCode,
+  });
 
   final String message;
   final bool isNetworkError;
+  final int? statusCode;
 
   @override
   String toString() => message;
@@ -64,15 +71,46 @@ class SahaayApiService {
   SahaayApiService({
     http.Client? client,
     String? baseUrl,
-  })  : _baseUrl = baseUrl ?? AppConfig.apiBaseUrl,
-        _client = client ??
-            SecureHttpClient(
-              timeout: AppConfig.telemetryTimeout,
-              allowInsecureLocalhost: AppConfig.isLocalDevBackend,
-            );
+  })  : _customClient = client,
+        _baseUrl = _normalizeBaseUrl(baseUrl ?? AppConfig.apiBaseUrl);
 
-  final String _baseUrl;
-  final http.Client _client;
+  final http.Client? _customClient;
+  String _baseUrl;
+  http.Client? _internalClient;
+
+  String get baseUrl => _baseUrl;
+
+  http.Client get _client {
+    if (_customClient != null) return _customClient;
+    return _internalClient ??= _createClient(_baseUrl);
+  }
+
+  static String _normalizeBaseUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return AppConfig.apiBaseUrl;
+    return trimmed.endsWith('/')
+        ? trimmed.substring(0, trimmed.length - 1)
+        : trimmed;
+  }
+
+  static http.Client _createClient(String url) {
+    final uri = Uri.tryParse(url);
+    return SecureHttpClient(
+      timeout: AppConfig.telemetryTimeout,
+      allowInsecureLocalhost: AppConfig.isLocalOrPrivateUri(uri),
+    );
+  }
+
+  /// Updates the backend base URL at runtime (e.g. LAN server IP for physical devices).
+  void setBaseUrl(String? url) {
+    final next = _normalizeBaseUrl(url ?? AppConfig.apiBaseUrl);
+    if (next == _baseUrl) return;
+    _baseUrl = next;
+    if (_customClient == null) {
+      _internalClient?.close();
+      _internalClient = _createClient(next);
+    }
+  }
 
   Uri _uri(String path, [Map<String, String>? queryParameters]) {
     final raw = '$_baseUrl$path';
@@ -96,6 +134,7 @@ class SahaayApiService {
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SahaayApiException(
           'Service returned status ${response.statusCode}.',
+          statusCode: response.statusCode,
         );
       }
       return jsonDecode(response.body);
@@ -138,6 +177,7 @@ class SahaayApiService {
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SahaayApiException(
           'Service returned status ${response.statusCode}.',
+          statusCode: response.statusCode,
         );
       }
       return jsonDecode(response.body);
@@ -161,23 +201,200 @@ class SahaayApiService {
     }
   }
 
-  /// Fetches live Open-Meteo weather payload for [taluka] from `GET /weather/{taluka}`.
+  /// Fetches live Open-Meteo weather payload for [taluka] from `GET /weather/{taluka}`,
+  /// falling back directly to Open-Meteo if the SAHAAY proxy receives upstream
+  /// 502/503/504 throttling or times out during cold starts.
   Future<TalukaWeather> fetchWeather(String taluka) async {
     final encoded = Uri.encodeComponent(taluka);
-    final data = await _getJson('/weather/$encoded');
-    if (data is! Map<String, dynamic>) {
-      throw const SahaayApiException('Unexpected weather response format.');
+    try {
+      final data = await _getJson('/weather/$encoded');
+      if (data is! Map<String, dynamic>) {
+        throw const SahaayApiException('Unexpected weather response format.');
+      }
+      return TalukaWeather.fromJson(data);
+    } on SahaayApiException catch (err) {
+      final canFallback = err.statusCode == 502 ||
+          err.statusCode == 503 ||
+          err.statusCode == 504 ||
+          err.isNetworkError;
+      if (!canFallback) rethrow;
+      return _fetchWeatherDirectlyFromOpenMeteo(taluka);
     }
-    return TalukaWeather.fromJson(data);
+  }
+
+  Future<Map<String, dynamic>> _fetchRawOpenMeteo(TalukaCoordinate coord) async {
+    final uri = Uri.https('api.open-meteo.com', '/v1/forecast', {
+      'latitude': coord.lat.toString(),
+      'longitude': coord.long.toString(),
+      'current': 'precipitation,relative_humidity_2m,temperature_2m,wind_speed_10m',
+      'hourly': 'precipitation,relative_humidity_2m,temperature_2m',
+      'daily':
+          'precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration',
+      'past_days': '7',
+      'forecast_days': '3',
+      'timezone': 'Asia/Kolkata',
+    });
+
+    try {
+      final response = await _client
+          .get(uri, headers: const {'Accept': 'application/json'})
+          .timeout(AppConfig.telemetryTimeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw SahaayApiException(
+          'Weather upstream returned status ${response.statusCode}.',
+          statusCode: response.statusCode,
+        );
+      }
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const SahaayApiException('Unexpected Open-Meteo format.');
+      }
+      return decoded;
+    } on TimeoutException {
+      throw const SahaayApiException(
+        'Request timed out. Check connection and retry.',
+        isNetworkError: true,
+      );
+    } on SocketException {
+      throw const SahaayApiException(
+        'Unable to reach weather service.',
+        isNetworkError: true,
+      );
+    } on http.ClientException {
+      throw const SahaayApiException(
+        'Unable to connect to weather service.',
+        isNetworkError: true,
+      );
+    }
+  }
+
+  Future<TalukaWeather> _fetchWeatherDirectlyFromOpenMeteo(String taluka) async {
+    final coord = GeoUtils.findTaluka(taluka);
+    final raw = await _fetchRawOpenMeteo(coord);
+
+    final current = (raw['current'] as Map<String, dynamic>?) ?? const {};
+    final daily = (raw['daily'] as Map<String, dynamic>?) ?? const {};
+    final hourly = (raw['hourly'] as Map<String, dynamic>?) ?? const {};
+
+    final precipSums = (daily['precipitation_sum'] as List<dynamic>?) ?? const [];
+    final todayRain = precipSums.length > 7
+        ? _asDouble(precipSums[7], _asDouble(current['precipitation'], 0.0))
+        : _asDouble(current['precipitation'], 0.0);
+
+    final hourlyTime = (hourly['time'] as List<dynamic>?) ?? const [];
+    final hourlyPrecip =
+        (hourly['precipitation'] as List<dynamic>?) ?? const [];
+    final hourlyTemp =
+        (hourly['temperature_2m'] as List<dynamic>?) ?? const [];
+    final hourlyHumidity =
+        (hourly['relative_humidity_2m'] as List<dynamic>?) ?? const [];
+
+    final currentTime = (current['time'] ?? '').toString();
+    final prefix = currentTime.length >= 13
+        ? '${currentTime.replaceAll(' ', 'T').substring(0, 13)}:00'
+        : '';
+    var startIdx = 0;
+    if (prefix.isNotEmpty) {
+      final found = hourlyTime.indexWhere((e) => e.toString() == prefix);
+      if (found >= 0) startIdx = found;
+    }
+
+    final forecast72h = <Map<String, dynamic>>[];
+    for (var i = startIdx;
+        i < hourlyTime.length && forecast72h.length < 72;
+        i++) {
+      forecast72h.add({
+        'time': hourlyTime[i].toString().replaceAll('T', ' '),
+        'rainfall': i < hourlyPrecip.length ? _asDouble(hourlyPrecip[i], 0.0) : 0.0,
+        'temperature': i < hourlyTemp.length ? _asDouble(hourlyTemp[i], 0.0) : 0.0,
+        'humidity': i < hourlyHumidity.length ? _asDouble(hourlyHumidity[i], 0.0) : 0.0,
+      });
+    }
+
+    return TalukaWeather.fromJson(
+      {
+        'taluka': coord.name,
+        'lat': coord.lat,
+        'long': coord.long,
+        'current': {
+          'rainfall_24h': (todayRain * 10).roundToDouble() / 10,
+          'humidity': _asDouble(current['relative_humidity_2m'], 80.0),
+          'temperature': _asDouble(current['temperature_2m'], 28.0),
+          'wind_speed': _asDouble(current['wind_speed_10m'], 12.0),
+          'time': currentTime,
+        },
+        'forecast_72h': forecast72h,
+      },
+      fetchedAt: DateTime.now(),
+      isCached: false,
+    );
   }
 
   /// Fetches ML flood-risk prediction for [taluka] from `POST /predict`.
+  /// When `/predict` fails upstream Open-Meteo lookup (HTTP 502/503/504),
+  /// retries with client-fetched Open-Meteo lag features so the backend runs
+  /// Random Forest inference locally without external API failure.
   Future<MlFloodPrediction> predictRisk(String taluka) async {
-    final data = await _postJson('/predict', {'taluka': taluka});
-    if (data is! Map<String, dynamic>) {
-      throw const SahaayApiException('Unexpected flood prediction format.');
+    try {
+      final data = await _postJson('/predict', {'taluka': taluka});
+      if (data is! Map<String, dynamic>) {
+        throw const SahaayApiException('Unexpected flood prediction format.');
+      }
+      return MlFloodPrediction.fromJson(data);
+    } on SahaayApiException catch (err) {
+      if (err.statusCode != 502 &&
+          err.statusCode != 503 &&
+          err.statusCode != 504) {
+        rethrow;
+      }
+      final coord = GeoUtils.findTaluka(taluka);
+      final raw = await _fetchRawOpenMeteo(coord);
+      final daily = (raw['daily'] as Map<String, dynamic>?) ?? const {};
+      final current = (raw['current'] as Map<String, dynamic>?) ?? const {};
+      final precip = (daily['precipitation_sum'] as List<dynamic>?) ?? const [];
+      final tMax = (daily['temperature_2m_max'] as List<dynamic>?) ?? const [];
+      final tMin = (daily['temperature_2m_min'] as List<dynamic>?) ?? const [];
+      final winds = (daily['wind_speed_10m_max'] as List<dynamic>?) ?? const [];
+      final et0s =
+          (daily['et0_fao_evapotranspiration'] as List<dynamic>?) ?? const [];
+
+      // `past_days=7` puts today at index 7 (fallback to last element if shorter).
+      final idx = precip.length > 7 ? 7 : (precip.isEmpty ? 0 : precip.length - 1);
+      double lagAt(List<dynamic> list, int i, double def) =>
+          (i >= 0 && i < list.length) ? _asDouble(list[i], def) : def;
+
+      final r1 = lagAt(precip, idx, 0.0);
+      final r2 = lagAt(precip, idx - 1, 0.0);
+      final r3 = lagAt(precip, idx - 2, 0.0);
+      var sum7 = 0.0;
+      for (var i = (idx - 6).clamp(0, precip.length); i <= idx && i < precip.length; i++) {
+        sum7 += _asDouble(precip[i], 0.0);
+      }
+
+      final now = DateTime.now();
+      final isMonsoon = (now.month >= 6 && now.month <= 9) ? 1 : 0;
+
+      final retryData = await _postJson('/predict', {
+        'taluka': coord.name,
+        'rain_lag1': r1,
+        'rain_lag2': r2,
+        'rain_lag3': r3,
+        'rain_sum_3d': r1 + r2 + r3,
+        'rain_sum_7d': sum7,
+        'rain_change_1_2': r1 - r2,
+        'temp_max_lag1': lagAt(tMax, idx, 30.0),
+        'temp_min_lag1': lagAt(tMin, idx, 24.0),
+        'humidity_lag1': _asDouble(current['relative_humidity_2m'], 80.0),
+        'wind_lag1': lagAt(winds, idx, _asDouble(current['wind_speed_10m'], 12.0)),
+        'et0_lag1': lagAt(et0s, idx, 3.0),
+        'month': now.month,
+        'is_monsoon': isMonsoon,
+      });
+      if (retryData is! Map<String, dynamic>) {
+        throw const SahaayApiException('Unexpected flood prediction format.');
+      }
+      return MlFloodPrediction.fromJson(retryData);
     }
-    return MlFloodPrediction.fromJson(data);
   }
 
   /// Fetches ECMWF GloFAS river telemetry from `GET /river-telemetry/{taluka}`.
@@ -249,6 +466,7 @@ class SahaayApiService {
     String? placeName;
     String? stateName;
     String? matchedTaluka;
+    var mentionsRatnagiri = false;
 
     try {
       final data = await _getJson(
@@ -265,6 +483,8 @@ class SahaayApiService {
         final displayName = (data['display_name'] ?? '').toString();
         final combinedSearch = '$displayName ${jsonEncode(address)}';
         matchedTaluka = GeoUtils.lookupTalukaByTown(combinedSearch);
+        mentionsRatnagiri =
+            combinedSearch.toLowerCase().contains('ratnagiri');
 
         final rawLocality = address['city'] ??
             address['town'] ??
@@ -297,6 +517,9 @@ class SahaayApiService {
         .roundToDouble() /
         10;
 
+    final isWithinDistrict =
+        mentionsRatnagiri || matchedTaluka != null || nearest.distanceKm <= 85.0;
+
     final displayLabel = placeName != null
         ? (stateName != null ? '$placeName, $stateName' : placeName)
         : '$talukaName, Maharashtra';
@@ -305,6 +528,7 @@ class SahaayApiService {
       displayLabel: displayLabel,
       resolvedTaluka: talukaName,
       distanceKm: distKm,
+      isRatnagiriDistrict: isWithinDistrict,
     );
   }
 
@@ -331,7 +555,8 @@ class SahaayApiService {
         name: (raw['name'] ?? 'Relief Shelter').toString(),
         taluka: (raw['taluka'] ?? 'Chiplun').toString(),
         address: (raw['address'] ?? '').toString(),
-        distanceKm: 1.5,
+        latitude: _asDouble(raw['latitude'] ?? raw['lat'], 0.0),
+        longitude: _asDouble(raw['longitude'] ?? raw['long'], 0.0),
         elevationMeters: _asInt(raw['elevation_meters'], 35),
         totalCapacity: total,
         occupiedBeds: occupied,
@@ -377,4 +602,10 @@ int _asInt(dynamic value, int fallback) {
   if (value is int) return value;
   if (value is num) return value.toInt();
   return int.tryParse(value?.toString() ?? '') ?? fallback;
+}
+
+double _asDouble(dynamic value, double fallback) {
+  if (value is double) return value;
+  if (value is num) return value.toDouble();
+  return double.tryParse(value?.toString() ?? '') ?? fallback;
 }

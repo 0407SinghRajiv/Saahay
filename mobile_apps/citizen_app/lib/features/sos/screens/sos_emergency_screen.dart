@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
@@ -37,7 +36,7 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
     super.dispose();
   }
 
-  void _showSosPreview(String taluka) {
+  void _showSosPreview(String taluka, {required bool isRatnagiriDistrict}) {
     final draft = SosRequestDraft(
       emergencyType: _selectedType,
       peopleCount: _peopleCount,
@@ -45,6 +44,9 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
       locationLabel: '$taluka Ward • GPS ready',
       notes: _notesController.text.trim(),
     );
+    final eocLabel = isRatnagiriDistrict
+        ? '$taluka / District EOC backend'
+        : 'Emergency Operations backend';
 
     showDialog<void>(
       context: context,
@@ -61,11 +63,11 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
           ],
         ),
         content: Text(
-          'Live SOS dispatch activates once connected to the Ratnagiri EOC backend.\n\n'
+          'Live SOS dispatch activates once connected to the $eocLabel.\n\n'
           'Prepared request:\n'
           '• Category: ${draft.emergencyType}\n'
           '• People needing rescue: ${draft.peopleCount}\n'
-          '• Taluka: ${draft.taluka}\n'
+          '• Jurisdiction: ${draft.taluka}\n'
           '• Location: ${draft.locationLabel}'
           '${draft.notes.isNotEmpty ? '\n• Notes: ${draft.notes}' : ''}',
         ),
@@ -81,7 +83,9 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final taluka = context.watch<CitizenAppProvider>().selectedTaluka;
+    final provider = context.watch<CitizenAppProvider>();
+    final taluka = provider.selectedTaluka;
+    final helplines = provider.jurisdictionHelplines;
 
     return Scaffold(
       appBar: AppBar(
@@ -144,7 +148,10 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
                             ),
                           ),
                           child: FilledButton(
-                            onPressed: () => _showSosPreview(taluka),
+                            onPressed: () => _showSosPreview(
+                              taluka,
+                              isRatnagiriDistrict: provider.isRatnagiriDistrict,
+                            ),
                             style: FilledButton.styleFrom(
                               backgroundColor: AppColors.emergencyRed,
                               foregroundColor: Colors.white,
@@ -294,7 +301,7 @@ class _SosEmergencyScreenState extends State<SosEmergencyScreen> {
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 12),
-                        ...AppConstants.emergencyHelplines.entries.map(
+                        ...helplines.entries.map(
                           (entry) => Padding(
                             padding: const EdgeInsets.symmetric(vertical: 6),
                             child: Row(

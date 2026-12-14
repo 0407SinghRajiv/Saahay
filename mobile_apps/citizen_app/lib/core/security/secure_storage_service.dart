@@ -29,6 +29,7 @@ class SecureStorageService implements SecureKeyValueStore {
 
   final MethodChannel _channel;
   final Map<String, String> _memoryCache = <String, String>{};
+  final Set<String> _knownMissingKeys = <String>{};
   bool _persistToDisk;
   bool _platformChannelAvailable = true;
 
@@ -39,6 +40,7 @@ class SecureStorageService implements SecureKeyValueStore {
   Future<void> setPersistToDisk(bool value) async {
     _persistToDisk = value;
     if (!value) {
+      _knownMissingKeys.clear();
       await _deleteAllFromPlatform();
     }
   }
@@ -46,6 +48,7 @@ class SecureStorageService implements SecureKeyValueStore {
   @override
   Future<void> write(String key, String value) async {
     _memoryCache[key] = value;
+    _knownMissingKeys.remove(key);
     if (!_persistToDisk || !_platformChannelAvailable) {
       return;
     }
@@ -66,6 +69,9 @@ class SecureStorageService implements SecureKeyValueStore {
     if (_memoryCache.containsKey(key)) {
       return _memoryCache[key];
     }
+    if (_knownMissingKeys.contains(key)) {
+      return null;
+    }
     if (!_persistToDisk || !_platformChannelAvailable) {
       return null;
     }
@@ -75,6 +81,9 @@ class SecureStorageService implements SecureKeyValueStore {
       });
       if (value != null) {
         _memoryCache[key] = value;
+        _knownMissingKeys.remove(key);
+      } else {
+        _knownMissingKeys.add(key);
       }
       return value;
     } on MissingPluginException {
@@ -88,6 +97,7 @@ class SecureStorageService implements SecureKeyValueStore {
   @override
   Future<void> delete(String key) async {
     _memoryCache.remove(key);
+    _knownMissingKeys.add(key);
     if (!_platformChannelAvailable) return;
     try {
       await _channel.invokeMethod<void>('delete', <String, String>{'key': key});
@@ -101,13 +111,18 @@ class SecureStorageService implements SecureKeyValueStore {
   @override
   Future<bool> containsKey(String key) async {
     if (_memoryCache.containsKey(key)) return true;
+    if (_knownMissingKeys.contains(key)) return false;
     if (!_persistToDisk || !_platformChannelAvailable) return false;
     try {
       final result = await _channel.invokeMethod<bool>(
         'containsKey',
         <String, String>{'key': key},
       );
-      return result ?? false;
+      final exists = result ?? false;
+      if (!exists) {
+        _knownMissingKeys.add(key);
+      }
+      return exists;
     } on MissingPluginException {
       _platformChannelAvailable = false;
       return false;
@@ -119,6 +134,7 @@ class SecureStorageService implements SecureKeyValueStore {
   @override
   Future<void> deleteAll() async {
     _memoryCache.clear();
+    _knownMissingKeys.clear();
     await _deleteAllFromPlatform();
   }
 

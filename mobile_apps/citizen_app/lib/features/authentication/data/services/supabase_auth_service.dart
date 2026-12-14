@@ -18,11 +18,13 @@ class SupabaseAuthService {
     required this._client,
     required this._secureStorage,
     String? persistSessionKey,
+    this.startupRefreshTimeout = const Duration(seconds: 3),
   }) : _persistSessionKey = persistSessionKey ?? _defaultPersistSessionKey();
 
   final SupabaseClient _client;
   final SecureStorageService _secureStorage;
   final String _persistSessionKey;
+  final Duration startupRefreshTimeout;
   final StreamController<AuthSessionEvent> _backgroundEvents =
       StreamController<AuthSessionEvent>.broadcast();
 
@@ -200,22 +202,15 @@ class SupabaseAuthService {
       return null;
     }
 
-    try {
-      final recovered = await _client.auth.recoverSession(raw);
-      if (recovered.session != null) {
-        return recovered.session;
-      }
-    } catch (err) {
-      if (AuthErrorMapper.isGenuineSessionInvalidation(err)) {
-        await signOut();
-        return null;
-      }
-    }
-
+    // Parse encrypted local session JSON without triggering an eager
+    // blocking network refresh inside GoTrue's recoverSession().
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
-        return Session.fromJson(decoded);
+        final parsed = Session.fromJson(decoded);
+        if (parsed != null) {
+          return parsed;
+        }
       }
     } catch (_) {
       // Ignore malformed JSON; treat as unauthenticated.
@@ -225,8 +220,8 @@ class SupabaseAuthService {
   }
 
   /// Restores persisted encrypted session with fast local validation so the
-  /// splash screen never stalls on network round-trips when a valid local
-  /// session exists.
+  /// splash screen never stalls on network round-trips or sequential profile
+  /// queries when a valid session exists.
   Future<SessionRestoreResult> restoreAndValidateSession() async {
     try {
       final session = await _resolveLocalSession();
@@ -254,7 +249,7 @@ class SupabaseAuthService {
         }
       }
 
-      return await _refreshAndValidateSession(session);
+      return await _refreshAndValidateSession(session, isStartup: true);
     } on AppAuthException catch (err) {
       if (err.type == AuthErrorType.unauthorizedRole) {
         await signOut();
@@ -297,12 +292,13 @@ class SupabaseAuthService {
       }
     }
 
-    return _refreshAndValidateSession(session);
+    return _refreshAndValidateSession(session, isStartup: false);
   }
 
   Future<SessionRestoreResult> _refreshAndValidateSession(
-    Session localSession,
-  ) async {
+    Session localSession, {
+    bool isStartup = false,
+  }) async {
     final existingCompleter = _activeRefreshCompleter;
     if (existingCompleter != null) {
       return existingCompleter.future;
@@ -312,7 +308,10 @@ class SupabaseAuthService {
     _activeRefreshCompleter = completer;
 
     try {
-      final result = await _performRefreshAndValidate(localSession);
+      final result = await _performRefreshAndValidate(
+        localSession,
+        isStartup: isStartup,
+      );
       completer.complete(result);
       return result;
     } catch (err) {
@@ -328,8 +327,9 @@ class SupabaseAuthService {
   }
 
   Future<SessionRestoreResult> _performRefreshAndValidate(
-    Session localSession,
-  ) async {
+    Session localSession, {
+    bool isStartup = false,
+  }) async {
     final refreshToken = localSession.refreshToken;
     if (refreshToken == null || refreshToken.trim().isEmpty) {
       await signOut();
@@ -338,10 +338,20 @@ class SupabaseAuthService {
       );
     }
 
+    // Enforce local citizen role check immediately before waiting on network.
     try {
-      final refreshed = await _client.auth
-          .refreshSession(refreshToken)
-          .timeout(AppConfig.requestTimeout);
+      RoleGuard.verifyCitizenAuthorization(user: localSession.user);
+    } on AppAuthException catch (roleErr) {
+      await signOut();
+      return SessionRestoreResult.sessionExpired(failureMessage: roleErr.message);
+    }
+
+    final timeout =
+        isStartup ? startupRefreshTimeout : AppConfig.requestTimeout;
+    final refreshFuture = _client.auth.refreshSession(refreshToken);
+
+    try {
+      final refreshed = await refreshFuture.timeout(timeout);
       final nextSession = refreshed.session ?? _client.auth.currentSession;
       if (nextSession == null) {
         await signOut();
@@ -355,6 +365,18 @@ class SupabaseAuthService {
       final verifiedRole = RoleGuard.verifyCitizenAuthorization(
         user: nextSession.user,
       );
+
+      if (isStartup) {
+        // Verify public.profiles & server user silently after navigating
+        // so splash transition is never delayed by a second network round-trip.
+        final quickUser = CitizenUser.fromSupabase(
+          user: nextSession.user,
+          verifiedRole: verifiedRole,
+        );
+        unawaited(_verifyUserProfileInBackground(nextSession.user));
+        return SessionRestoreResult.authenticated(quickUser);
+      }
+
       final citizen =
           await _verifyUserAndLoadProfile(nextSession.user).catchError(
         (Object err) {
@@ -369,6 +391,13 @@ class SupabaseAuthService {
         },
       );
       return SessionRestoreResult.authenticated(citizen);
+    } on TimeoutException catch (err) {
+      // On slow networks, let the citizen into Home with their verified local
+      // session and keep monitoring the in-flight refresh outcome silently.
+      if (isStartup) {
+        unawaited(_awaitBackgroundRefreshOutcome(refreshFuture));
+      }
+      return _offlineFallbackResult(localSession, err.message);
     } on AppAuthException catch (err) {
       if (err.type == AuthErrorType.unauthorizedRole ||
           err.type == AuthErrorType.sessionExpired) {
@@ -390,6 +419,81 @@ class SupabaseAuthService {
       // offline until connectivity recovers.
       final mapped = AuthErrorMapper.fromError(err);
       return _offlineFallbackResult(localSession, mapped.message);
+    }
+  }
+
+  Future<void> _awaitBackgroundRefreshOutcome(
+    Future<AuthResponse> refreshFuture,
+  ) async {
+    try {
+      final refreshed = await refreshFuture;
+      final nextSession = refreshed.session ?? _client.auth.currentSession;
+      if (nextSession == null) {
+        await signOut();
+        _backgroundEvents.add(
+          const AuthSessionEvent(
+            type: AuthSessionEventType.sessionExpired,
+            message: 'Your session has expired. Please sign in again.',
+          ),
+        );
+        return;
+      }
+
+      await _persistSession(nextSession);
+      final citizen = await _verifyUserAndLoadProfile(nextSession.user);
+      _backgroundEvents.add(
+        AuthSessionEvent(
+          type: AuthSessionEventType.tokenRefreshed,
+          user: citizen,
+        ),
+      );
+    } on AppAuthException catch (err) {
+      if (err.type == AuthErrorType.unauthorizedRole ||
+          err.type == AuthErrorType.sessionExpired) {
+        await signOut();
+        _backgroundEvents.add(
+          AuthSessionEvent(
+            type: AuthSessionEventType.sessionExpired,
+            message: err.message,
+          ),
+        );
+      }
+    } catch (err) {
+      if (AuthErrorMapper.isGenuineSessionInvalidation(err)) {
+        final mapped = AuthErrorMapper.fromError(err);
+        await signOut();
+        _backgroundEvents.add(
+          AuthSessionEvent(
+            type: AuthSessionEventType.sessionExpired,
+            message: mapped.message,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _verifyUserProfileInBackground(User user) async {
+    try {
+      final citizenUser = await _verifyUserAndLoadProfile(user);
+      _backgroundEvents.add(
+        AuthSessionEvent(
+          type: AuthSessionEventType.userUpdated,
+          user: citizenUser,
+        ),
+      );
+    } on AppAuthException catch (err) {
+      if (err.type == AuthErrorType.unauthorizedRole ||
+          err.type == AuthErrorType.sessionExpired) {
+        await signOut();
+        _backgroundEvents.add(
+          AuthSessionEvent(
+            type: AuthSessionEventType.sessionExpired,
+            message: err.message,
+          ),
+        );
+      }
+    } catch (_) {
+      // Transient profile lookup failure does not revoke a valid session.
     }
   }
 
@@ -681,17 +785,92 @@ class SupabaseAuthService {
     }
   }
 
+  Future<CitizenUser> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
+  }) async {
+    final user = _client.auth.currentUser;
+    if (user == null) {
+      throw const AppAuthException(
+        type: AuthErrorType.sessionExpired,
+        message: 'Your session has expired. Please sign in again.',
+        statusCode: 401,
+      );
+    }
+
+    final cleanName = InputValidator.sanitizeText(fullName);
+    final cleanPhone = InputValidator.sanitizeText(phone);
+    final cleanTaluka = InputValidator.sanitizeText(taluka);
+    final cleanShop =
+        shopName != null ? InputValidator.sanitizeText(shopName) : null;
+
+    final errors = <String?>[
+      InputValidator.validateFullName(cleanName),
+      InputValidator.validateMobile(cleanPhone),
+      InputValidator.validateTaluka(cleanTaluka),
+    ].whereType<String>().toList();
+
+    if (errors.isNotEmpty) {
+      throw AppAuthException(
+        type: AuthErrorType.validationError,
+        message: errors.first,
+        statusCode: 400,
+      );
+    }
+
+    // Never allow client-side modification of role.
+    final updateColumns = <String, dynamic>{
+      'full_name': cleanName,
+      'phone': cleanPhone,
+      'taluka': cleanTaluka,
+      'shop_name': ?cleanShop,
+    };
+
+    await _client
+        .from('profiles')
+        .update(updateColumns)
+        .eq('id', user.id)
+        .timeout(AppConfig.requestTimeout);
+
+    final userResponse = await _client.auth
+        .updateUser(
+          UserAttributes(
+            data: <String, dynamic>{
+              'name': cleanName,
+              'phone': cleanPhone,
+              'taluka': cleanTaluka,
+              'shopName': ?cleanShop,
+            },
+          ),
+        )
+        .timeout(AppConfig.requestTimeout);
+
+    final updatedUser = userResponse.user ?? user;
+    final currentSession = _client.auth.currentSession;
+    if (currentSession != null) {
+      await _persistSession(currentSession);
+    }
+
+    return _verifyUserAndLoadProfile(
+      updatedUser,
+      fallbackPhone: cleanPhone,
+    );
+  }
+
   Future<CitizenUser> _verifyUserAndLoadProfile(
     User user, {
     String fallbackPhone = '',
     bool syncMissingProfile = false,
   }) async {
     // Parameterized PostgREST query to `public.profiles` (no raw SQL).
+    // Note: live `public.profiles` columns are id, full_name, phone, role, taluka, shop_name, created_at.
     Map<String, dynamic>? dbProfile;
     try {
       dbProfile = await _client
           .from('profiles')
-          .select('id, full_name, phone, email, taluka, role, shop_name')
+          .select('id, full_name, phone, taluka, role, shop_name')
           .eq('id', user.id)
           .maybeSingle()
           .timeout(AppConfig.requestTimeout);
@@ -755,7 +934,6 @@ class SupabaseAuthService {
               'id': userId,
               'full_name': fullName,
               'phone': phone,
-              'email': email,
               'taluka': taluka,
               'role': role,
               'shop_name': shopName,

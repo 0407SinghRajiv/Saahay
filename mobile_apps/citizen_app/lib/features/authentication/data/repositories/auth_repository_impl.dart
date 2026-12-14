@@ -1,6 +1,7 @@
 import '../../../../core/errors/auth_exception.dart';
 import '../../domain/repositories/auth_repository.dart';
 import '../models/auth_session_model.dart';
+import '../models/citizen_user_model.dart';
 import '../services/supabase_auth_service.dart';
 
 /// Concrete [AuthRepository] delegating to [SupabaseAuthService] and
@@ -84,6 +85,25 @@ class AuthRepositoryImpl implements AuthRepository {
         password: password,
         taluka: taluka,
         role: role,
+        shopName: shopName,
+      );
+    } catch (err) {
+      throw AuthErrorMapper.fromError(err);
+    }
+  }
+
+  @override
+  Future<CitizenUser> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
+  }) async {
+    try {
+      return await _authService.updateProfile(
+        fullName: fullName,
+        phone: phone,
+        taluka: taluka,
         shopName: shopName,
       );
     } catch (err) {

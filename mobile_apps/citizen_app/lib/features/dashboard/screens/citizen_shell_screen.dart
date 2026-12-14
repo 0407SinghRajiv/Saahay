@@ -20,11 +20,16 @@ import 'citizen_dashboard_screen.dart';
 /// 2. Report
 /// 3. Safe Zones
 /// 4. Profile
-class CitizenShellScreen extends StatelessWidget {
+class CitizenShellScreen extends StatefulWidget {
   const CitizenShellScreen({super.key, this.clock});
 
   final DateTime Function()? clock;
 
+  @override
+  State<CitizenShellScreen> createState() => _CitizenShellScreenState();
+}
+
+class _CitizenShellScreenState extends State<CitizenShellScreen> {
   static const List<_NavItem> _items = [
     _NavItem(
       icon: Icons.home_outlined,
@@ -53,23 +58,68 @@ class CitizenShellScreen extends StatelessWidget {
     ),
   ];
 
+  final List<bool> _visitedTabs = <bool>[true, false, false, false, false];
+  late final List<Widget?> _cachedPages;
+
+  @override
+  void initState() {
+    super.initState();
+    _cachedPages = List<Widget?>.filled(_items.length, null);
+    _cachedPages[0] = CitizenDashboardScreen(clock: widget.clock);
+  }
+
+  Widget _buildTabPage(int index) {
+    return _cachedPages[index] ??= switch (index) {
+      0 => CitizenDashboardScreen(clock: widget.clock),
+      1 => const DisasterMapScreen(embedded: true),
+      2 => const ReportIncidentScreen(embedded: true),
+      3 => const NearbySafeZonesScreen(embedded: true),
+      4 => const UserProfileScreen(embedded: true),
+      _ => const SizedBox.shrink(),
+    };
+  }
+
+  void _onSelectTab(int index) {
+    if (index < 0 || index >= _items.length) return;
+    if (!_visitedTabs[index]) {
+      setState(() {
+        _visitedTabs[index] = true;
+      });
+    }
+    context.read<CitizenAppProvider>().setTabIndex(index);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final provider = context.watch<CitizenAppProvider>();
-    final currentIndex = provider.currentTabIndex.clamp(0, _items.length - 1);
-    final useRail = !ResponsiveUtils.isCompact(context);
+    // Select only currentTabIndex so weather/alerts/location updates do not
+    // rebuild the navigation shell and inactive tabs unnecessarily.
+    final currentIndex = context
+        .select<CitizenAppProvider, int>((p) => p.currentTabIndex)
+        .clamp(0, _items.length - 1);
 
-    final pages = [
-      CitizenDashboardScreen(clock: clock),
-      const DisasterMapScreen(embedded: true),
-      const ReportIncidentScreen(embedded: true),
-      const NearbySafeZonesScreen(embedded: true),
-      const UserProfileScreen(embedded: true),
-    ];
+    if (!_visitedTabs[currentIndex]) {
+      _visitedTabs[currentIndex] = true;
+    }
+
+    final useRail = !ResponsiveUtils.isCompact(context);
 
     final body = IndexedStack(
       index: currentIndex,
-      children: pages,
+      children: List<Widget>.generate(_items.length, (index) {
+        if (!_visitedTabs[index]) {
+          return const SizedBox.shrink();
+        }
+        final isActive = index == currentIndex;
+        return IgnorePointer(
+          ignoring: !isActive,
+          child: AnimatedOpacity(
+            opacity: isActive ? 1.0 : 0.0,
+            duration: AppMotion.fast,
+            curve: AppMotion.easeOut,
+            child: _buildTabPage(index),
+          ),
+        );
+      }),
     );
 
     if (useRail) {
@@ -78,7 +128,7 @@ class CitizenShellScreen extends StatelessWidget {
           children: [
             NavigationRail(
               selectedIndex: currentIndex,
-              onDestinationSelected: provider.setTabIndex,
+              onDestinationSelected: _onSelectTab,
               labelType: NavigationRailLabelType.all,
               backgroundColor: AppColors.surface,
               indicatorColor: AppColors.primaryBlueSoft,
@@ -112,7 +162,7 @@ class CitizenShellScreen extends StatelessWidget {
       bottomNavigationBar: _PolishedBottomBar(
         items: _items,
         currentIndex: currentIndex,
-        onTap: provider.setTabIndex,
+        onTap: _onSelectTab,
       ),
     );
   }
@@ -152,8 +202,8 @@ class _PolishedBottomBar extends StatelessWidget {
       ),
       child: SafeArea(
         top: false,
-        child: SizedBox(
-          height: 64,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 64),
           child: Row(
             children: List.generate(items.length, (index) {
               final item = items[index];
@@ -186,7 +236,7 @@ class _BottomNavButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = selected ? AppColors.primaryBlue : AppColors.textMuted;
+    final color = selected ? AppColors.primaryNavy : AppColors.textMuted;
 
     return Semantics(
       selected: selected,
@@ -197,48 +247,41 @@ class _BottomNavButton extends StatelessWidget {
         splashColor: AppColors.primaryBlueSoft.withValues(alpha: 0.5),
         highlightColor: Colors.transparent,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               AnimatedContainer(
                 duration: AppMotion.fast,
                 curve: AppMotion.easeOut,
-                padding: EdgeInsets.symmetric(
-                  horizontal: selected ? 14 : 10,
-                  vertical: 4,
-                ),
+                width: 48,
+                height: 28,
+                alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: selected
                       ? AppColors.primaryBlueSoft
                       : Colors.transparent,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(14),
                 ),
-                child: AnimatedScale(
-                  scale: selected ? 1.04 : 1.0,
-                  duration: AppMotion.fast,
-                  curve: AppMotion.easeOut,
-                  child: Icon(
-                    selected ? item.activeIcon : item.icon,
-                    size: 22,
-                    color: selected ? AppColors.primaryNavy : color,
-                  ),
+                child: Icon(
+                  selected ? item.activeIcon : item.icon,
+                  size: 20,
+                  color: selected ? AppColors.primaryNavy : color,
                 ),
               ),
-              const SizedBox(height: 3),
-              AnimatedDefaultTextStyle(
-                duration: AppMotion.fast,
-                curve: AppMotion.easeOut,
+              const SizedBox(height: 4),
+              Text(
+                item.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.labelSmall!.copyWith(
                       fontSize: 11,
+                      height: 1.2,
                       fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: selected ? AppColors.primaryNavy : color,
+                      color: color,
                     ),
-                child: Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
               ),
             ],
           ),

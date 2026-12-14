@@ -10,9 +10,12 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
+  flutter_map: ^7.0.2
   geolocator: ^13.0.4
   google_fonts: ^6.3.3
   http: ^1.6.0
+  image_picker: ^1.1.2
+  latlong2: ^0.9.1
   provider: ^6.1.5+1
   shared_preferences: ^2.5.5
   supabase_flutter: ^2.17.2

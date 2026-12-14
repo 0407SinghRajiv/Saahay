@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sahaay_citizen/app.dart';
 import 'package:sahaay_citizen/core/constants/app_routes.dart';
 import 'package:sahaay_citizen/core/errors/auth_exception.dart';
@@ -14,6 +17,7 @@ import 'package:sahaay_citizen/core/security/secure_storage_service.dart';
 import 'package:sahaay_citizen/core/security/secure_supabase_storage.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/auth_session_model.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/citizen_user_model.dart';
+import 'package:sahaay_citizen/features/authentication/data/services/supabase_auth_service.dart';
 import 'package:sahaay_citizen/features/authentication/domain/repositories/auth_repository.dart';
 import 'package:sahaay_citizen/features/authentication/presentation/providers/auth_provider.dart';
 import 'package:sahaay_citizen/shared/widgets/primary_button.dart';
@@ -104,6 +108,15 @@ class _MockAuthRepository implements AuthRepository {
       isEmailConfirmationRequired: true,
     );
   }
+
+  @override
+  Future<CitizenUser> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
+  }) async =>
+      throw UnimplementedError();
 
   @override
   Future<void> resendVerificationEmail({required String email}) async {}
@@ -682,6 +695,201 @@ void main() {
       );
 
       provider.dispose();
+    });
+  });
+
+  group('Startup Session Restoration & Latency Benchmarks', () {
+    String buildJwt({required int expiresAtEpochSeconds}) {
+      String encodeSegment(Map<String, dynamic> map) =>
+          base64Url.encode(utf8.encode(jsonEncode(map))).replaceAll('=', '');
+      final header = encodeSegment({'alg': 'HS256', 'typ': 'JWT'});
+      final payload = encodeSegment({
+        'sub': 'cit-boot-1',
+        'exp': expiresAtEpochSeconds,
+      });
+      return '$header.$payload.sig';
+    }
+
+    String encodeSessionJson({required int expiresAtEpochSeconds}) {
+      return jsonEncode({
+        'access_token': buildJwt(expiresAtEpochSeconds: expiresAtEpochSeconds),
+        'token_type': 'bearer',
+        'expires_in': 3600,
+        'expires_at': expiresAtEpochSeconds,
+        'refresh_token': 'refresh-token-xyz',
+        'user': {
+          'id': 'cit-boot-1',
+          'aud': 'authenticated',
+          'role': 'authenticated',
+          'email': 'citizen.boot@gmail.com',
+          'created_at': '2026-12-01T10:00:00Z',
+          'user_metadata': {
+            'name': 'Rajiv Sawant',
+            'phone': '9820011223',
+            'taluka': 'Chiplun',
+            'role': 'resident',
+          },
+          'app_metadata': <String, dynamic>{},
+        },
+      });
+    }
+
+    test('fresh launch with empty storage completes immediately without network calls', () async {
+      var networkCalls = 0;
+      final client = SupabaseClient(
+        'https://example.supabase.co',
+        'anon-key',
+        httpClient: MockClient((_) async {
+          networkCalls++;
+          return http.Response('{}', 500);
+        }),
+      );
+      addTearDown(client.dispose);
+
+      final storage = SecureStorageService();
+      final service = SupabaseAuthService(
+        client: client,
+        secureStorage: storage,
+        persistSessionKey: 'sb-example-auth-token',
+      );
+
+      final sw = Stopwatch()..start();
+      final result = await service.restoreAndValidateSession();
+      sw.stop();
+
+      expect(result.isAuthenticated, isFalse);
+      expect(result.wasExpired, isFalse);
+      expect(networkCalls, equals(0));
+      expect(sw.elapsedMilliseconds, lessThan(200));
+    });
+
+    test('expired access token refreshes fast without blocking on profiles query', () async {
+      var profileCalls = 0;
+      final futureExpiry =
+          DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/
+              1000;
+      final refreshedPayload = encodeSessionJson(expiresAtEpochSeconds: futureExpiry);
+
+      final client = SupabaseClient(
+        'https://example.supabase.co',
+        'anon-key',
+        httpClient: MockClient((request) async {
+          if (request.url.path.contains('/token')) {
+            return http.Response(refreshedPayload, 200);
+          }
+          if (request.url.path.contains('/rest/v1/profiles')) {
+            profileCalls++;
+            await Future<void>.delayed(const Duration(seconds: 2));
+            return http.Response('null', 200);
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      addTearDown(client.dispose);
+
+      final storage = SecureStorageService();
+      final expiredEpoch =
+          DateTime.now().subtract(const Duration(days: 2)).millisecondsSinceEpoch ~/
+              1000;
+      await storage.write(
+        'sb-example-auth-token',
+        encodeSessionJson(expiresAtEpochSeconds: expiredEpoch),
+      );
+
+      final service = SupabaseAuthService(
+        client: client,
+        secureStorage: storage,
+        persistSessionKey: 'sb-example-auth-token',
+      );
+
+      final sw = Stopwatch()..start();
+      final result = await service.restoreAndValidateSession();
+      sw.stop();
+
+      // Must authenticate right after /token without waiting 2s for /rest/v1/profiles.
+      expect(result.isAuthenticated, isTrue);
+      expect(result.isNetworkUnavailable, isFalse);
+      expect(result.user?.id, equals('cit-boot-1'));
+      expect(sw.elapsedMilliseconds, lessThan(500));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(profileCalls, equals(1));
+    });
+
+    test('slow network bounds startup refresh via startupRefreshTimeout and preserves session offline', () async {
+      final client = SupabaseClient(
+        'https://example.supabase.co',
+        'anon-key',
+        httpClient: MockClient((request) async {
+          await Future<void>.delayed(const Duration(seconds: 3));
+          return http.Response('{}', 503);
+        }),
+      );
+      addTearDown(client.dispose);
+
+      final storage = SecureStorageService();
+      final expiredEpoch =
+          DateTime.now().subtract(const Duration(hours: 6)).millisecondsSinceEpoch ~/
+              1000;
+      await storage.write(
+        'sb-example-auth-token',
+        encodeSessionJson(expiresAtEpochSeconds: expiredEpoch),
+      );
+
+      final service = SupabaseAuthService(
+        client: client,
+        secureStorage: storage,
+        persistSessionKey: 'sb-example-auth-token',
+        startupRefreshTimeout: const Duration(milliseconds: 120),
+      );
+
+      final sw = Stopwatch()..start();
+      final result = await service.restoreAndValidateSession();
+      sw.stop();
+
+      expect(result.isAuthenticated, isTrue);
+      expect(result.isNetworkUnavailable, isTrue);
+      expect(result.user?.id, equals('cit-boot-1'));
+      expect(sw.elapsedMilliseconds, lessThan(500));
+      // Encrypted refresh payload must NOT be erased on slow network.
+      expect(await storage.read('sb-example-auth-token'), isNotNull);
+    });
+
+    test('revoked refresh token clears session and returns sessionExpired', () async {
+      final client = SupabaseClient(
+        'https://example.supabase.co',
+        'anon-key',
+        httpClient: MockClient((request) async {
+          return http.Response(
+            jsonEncode({
+              'error': 'invalid_grant',
+              'error_description': 'Invalid Refresh Token: Refresh Token Not Found',
+            }),
+            400,
+          );
+        }),
+      );
+      addTearDown(client.dispose);
+
+      final storage = SecureStorageService();
+      final expiredEpoch =
+          DateTime.now().subtract(const Duration(days: 5)).millisecondsSinceEpoch ~/
+              1000;
+      await storage.write(
+        'sb-example-auth-token',
+        encodeSessionJson(expiresAtEpochSeconds: expiredEpoch),
+      );
+
+      final service = SupabaseAuthService(
+        client: client,
+        secureStorage: storage,
+        persistSessionKey: 'sb-example-auth-token',
+      );
+
+      final result = await service.restoreAndValidateSession();
+
+      expect(result.isAuthenticated, isFalse);
+      expect(result.wasExpired, isTrue);
+      expect(await storage.read('sb-example-auth-token'), isNull);
     });
   });
 }

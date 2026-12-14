@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../../../core/constants/app_constants.dart';
@@ -30,7 +29,6 @@ class _SplashScreenState extends State<SplashScreen> {
   @override
   void initState() {
     super.initState();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     scheduleMicrotask(_runSessionCheck);
   }
 
@@ -57,12 +55,6 @@ class _SplashScreenState extends State<SplashScreen> {
     final targetRoute =
         authProvider.isAuthenticated ? AppRoutes.home : AppRoutes.login;
     Navigator.of(context).pushReplacementNamed(targetRoute);
-  }
-
-  @override
-  void dispose() {
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    super.dispose();
   }
 
   @override

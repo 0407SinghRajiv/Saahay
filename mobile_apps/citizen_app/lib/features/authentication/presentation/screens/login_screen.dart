@@ -266,7 +266,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         'Register',
                         style: TextStyle(
                           color: AppColors.primaryBlue,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),

@@ -80,7 +80,7 @@ class RiverTelemetry {
   final double dangerThresholdM3s;
   final double dangerPercentage;
   final String provider;
-  final DateTime lastUpdated;
+  final DateTime? lastUpdated;
   final String normalFlowLabel;
   final double peakForecastDischargeM3s;
   final String peakForecastDate;
@@ -89,9 +89,8 @@ class RiverTelemetry {
   factory RiverTelemetry.fromJson(Map<String, dynamic> json) {
     final rawForecast = (json['forecast_7days'] as List<dynamic>?) ?? const [];
     final parsedUpdated = DateTime.tryParse(
-          (json['last_updated'] ?? '').toString(),
-        ) ??
-        DateTime.now();
+      (json['last_updated'] ?? '').toString(),
+    );
 
     return RiverTelemetry(
       taluka: (json['taluka'] ?? '').toString(),
@@ -128,7 +127,7 @@ class RiverTelemetry {
         'danger_threshold_m3s': dangerThresholdM3s,
         'danger_percentage': dangerPercentage,
         'provider': provider,
-        'last_updated': lastUpdated.toIso8601String(),
+        if (lastUpdated != null) 'last_updated': lastUpdated!.toIso8601String(),
         'normal_flow': normalFlowLabel,
         'peak_forecast_discharge': peakForecastDischargeM3s,
         'peak_forecast_date': peakForecastDate,
@@ -174,7 +173,7 @@ class CombinedFloodRisk {
 
   final RiverTelemetry? riverTelemetry;
   final MlFloodPrediction? mlPrediction;
-  final DateTime fetchedAt;
+  final DateTime? fetchedAt;
   final bool isCached;
 
   bool get hasAnyData => riverTelemetry != null || mlPrediction != null;
@@ -219,6 +218,9 @@ class CombinedFloodRisk {
     Map<String, dynamic> json, {
     bool isCached = false,
   }) {
+    final parsedFetchedAt = DateTime.tryParse(
+      (json['fetched_at'] ?? '').toString(),
+    );
     return CombinedFloodRisk(
       riverTelemetry: json['river_telemetry'] is Map<String, dynamic>
           ? RiverTelemetry.fromJson(
@@ -230,8 +232,7 @@ class CombinedFloodRisk {
               json['ml_prediction'] as Map<String, dynamic>,
             )
           : null,
-      fetchedAt: DateTime.tryParse((json['fetched_at'] ?? '').toString()) ??
-          DateTime.now(),
+      fetchedAt: isCached ? parsedFetchedAt : (parsedFetchedAt ?? DateTime.now()),
       isCached: isCached,
     );
   }
@@ -240,7 +241,7 @@ class CombinedFloodRisk {
         if (riverTelemetry != null)
           'river_telemetry': riverTelemetry!.toJson(),
         if (mlPrediction != null) 'ml_prediction': mlPrediction!.toJson(),
-        'fetched_at': fetchedAt.toIso8601String(),
+        if (fetchedAt != null) 'fetched_at': fetchedAt!.toIso8601String(),
       };
 }
 

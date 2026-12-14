@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_routes.dart';
+import '../../../core/security/input_validator.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
@@ -17,6 +18,21 @@ class UserProfileScreen extends StatelessWidget {
 
   final bool embedded;
 
+  Future<void> _openEditProfileSheet(
+    BuildContext context,
+    AuthProvider auth,
+    CitizenAppProvider provider,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _EditProfileSheet(
+        auth: auth,
+        provider: provider,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
@@ -27,6 +43,13 @@ class UserProfileScreen extends StatelessWidget {
       appBar: AppBar(
         automaticallyImplyLeading: !embedded,
         title: const Text('My Profile'),
+        actions: [
+          IconButton(
+            tooltip: 'Edit Profile',
+            onPressed: () => _openEditProfileSheet(context, auth, provider),
+            icon: const Icon(Icons.edit_outlined, size: 20),
+          ),
+        ],
       ),
       body: SafeArea(
         child: SingleChildScrollView(
@@ -293,6 +316,211 @@ class UserProfileScreen extends StatelessWidget {
                     auth.isLoading ? 'Signing Out...' : 'Sign Out',
                     style: const TextStyle(color: AppColors.emergencyRed),
                   ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EditProfileSheet extends StatefulWidget {
+  const _EditProfileSheet({
+    required this.auth,
+    required this.provider,
+  });
+
+  final AuthProvider auth;
+  final CitizenAppProvider provider;
+
+  @override
+  State<_EditProfileSheet> createState() => _EditProfileSheetState();
+}
+
+class _EditProfileSheetState extends State<_EditProfileSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _nameController;
+  late final TextEditingController _phoneController;
+  late final TextEditingController _shopController;
+  late String _selectedTaluka;
+  late bool _isShopkeeper;
+  String? _submitError;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final user = widget.auth.currentUser;
+    final profile = widget.provider.profile;
+    _nameController = TextEditingController(
+      text: user?.fullName ?? profile.fullName,
+    );
+    _phoneController = TextEditingController(
+      text:
+          user?.phone ?? (profile.phone == 'Not provided' ? '' : profile.phone),
+    );
+    _shopController = TextEditingController(text: user?.shopName ?? '');
+    _selectedTaluka = AppConstants.talukas.contains(profile.taluka)
+        ? profile.taluka
+        : AppConstants.talukas.first;
+    _isShopkeeper = (user?.role ?? '').toLowerCase() == 'shopkeeper';
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _phoneController.dispose();
+    _shopController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() {
+      _saving = true;
+      _submitError = null;
+    });
+
+    final ok = await widget.auth.updateProfile(
+      fullName: _nameController.text,
+      phone: _phoneController.text,
+      taluka: _selectedTaluka,
+      shopName: _isShopkeeper ? _shopController.text : null,
+    );
+    if (!mounted) return;
+
+    if (ok) {
+      await widget.provider.setSelectedTaluka(_selectedTaluka);
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      Navigator.of(context).pop();
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('Profile updated successfully')),
+      );
+    } else {
+      setState(() {
+        _saving = false;
+        _submitError =
+            widget.auth.errorMessage ?? 'Unable to update profile right now.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          16,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: SingleChildScrollView(
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Edit Profile',
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                    ),
+                    IconButton(
+                      onPressed:
+                          _saving ? null : () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Changes sync with your SAHAAY citizen account. Role cannot be altered.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 14),
+                if (_submitError != null) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.emergencyRedSoft,
+                      borderRadius:
+                          BorderRadius.circular(AppTheme.radiusControl),
+                    ),
+                    child: Text(
+                      _submitError!,
+                      style: const TextStyle(
+                        color: AppColors.emergencyRed,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                TextFormField(
+                  controller: _nameController,
+                  decoration: const InputDecoration(
+                    labelText: 'Full Name',
+                    prefixIcon: Icon(Icons.person_outline_rounded, size: 18),
+                  ),
+                  validator: InputValidator.validateFullName,
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _phoneController,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Mobile Number',
+                    prefixIcon: Icon(Icons.phone_outlined, size: 18),
+                  ),
+                  validator: InputValidator.validateMobile,
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _selectedTaluka,
+                  decoration: const InputDecoration(
+                    labelText: 'Primary Taluka',
+                    prefixIcon: Icon(Icons.location_on_outlined, size: 18),
+                  ),
+                  items: AppConstants.talukas
+                      .map((t) => DropdownMenuItem(value: t, child: Text(t)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setState(() => _selectedTaluka = v);
+                  },
+                ),
+                if (_isShopkeeper) ...[
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _shopController,
+                    decoration: const InputDecoration(
+                      labelText: 'Shop / Business Name',
+                      prefixIcon: Icon(Icons.storefront_outlined, size: 18),
+                    ),
+                    validator: (v) =>
+                        InputValidator.validateShopName(v, required: true),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                FilledButton(
+                  onPressed: _saving ? null : _save,
+                  child: _saving
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text('Save Changes'),
                 ),
               ],
             ),

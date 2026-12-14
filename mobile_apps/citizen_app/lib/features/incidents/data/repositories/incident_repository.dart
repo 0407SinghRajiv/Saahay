@@ -1,0 +1,225 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../../../../core/camera/camera_capture_service.dart';
+import '../../../../core/config/app_config.dart';
+import '../../../../models/incident_report_model.dart';
+
+/// Repository contract for citizen incident reporting & history.
+abstract class IncidentRepository {
+  Future<List<IncidentReport>> fetchMyIncidents({required String userId});
+
+  Future<IncidentReport> submitIncident({
+    required String userId,
+    required String submittedBy,
+    required String category,
+    required String title,
+    required String description,
+    required String severity,
+    required String taluka,
+    required String location,
+    required CapturedEvidencePhoto evidencePhoto,
+    String supportingInfo = '',
+  });
+
+  void Function() subscribeToMyIncidents({
+    required String userId,
+    required void Function() onChanged,
+  });
+}
+
+/// Supabase-backed incident repository reusing `public.incidents`,
+/// `public.incident_evidence`, and private bucket `incident-evidence`.
+class SupabaseIncidentRepository implements IncidentRepository {
+  SupabaseIncidentRepository({SupabaseClient? client})
+      : _overrideClient = client;
+
+  final SupabaseClient? _overrideClient;
+
+  static const String bucketName = 'incident-evidence';
+  static const List<String> categories = [
+    'Waterlogging',
+    'Road Blocked',
+    'Landslide',
+    'Bridge Damage',
+    'Power Outage',
+    'Potholes',
+  ];
+
+  SupabaseClient get _client => _overrideClient ?? Supabase.instance.client;
+
+  @override
+  Future<List<IncidentReport>> fetchMyIncidents({required String userId}) async {
+    if (userId.trim().isEmpty) return const [];
+
+    final rows = await _client
+        .from('incidents')
+        .select('*')
+        .eq('user_id', userId.trim())
+        .order('created_at', ascending: false)
+        .timeout(AppConfig.requestTimeout);
+
+    final list = (rows as List<dynamic>).whereType<Map<String, dynamic>>().toList();
+    return Future.wait(
+      list.map((row) async {
+        final photoPath = (row['photo_path'] ?? '').toString().trim();
+        final signedUrl = await _createSignedUrl(photoPath);
+        return IncidentReport.fromSupabase(row, photoSignedUrl: signedUrl);
+      }),
+    );
+  }
+
+  @override
+  Future<IncidentReport> submitIncident({
+    required String userId,
+    required String submittedBy,
+    required String category,
+    required String title,
+    required String description,
+    required String severity,
+    required String taluka,
+    required String location,
+    required CapturedEvidencePhoto evidencePhoto,
+    String supportingInfo = '',
+  }) async {
+    if (userId.trim().isEmpty) {
+      throw StateError('Authentication required to submit an incident.');
+    }
+    if (!evidencePhoto.isGeoVerified ||
+        evidencePhoto.latitude == null ||
+        evidencePhoto.longitude == null) {
+      throw StateError(
+        'Geo-verified camera photograph with GPS coordinates is required.',
+      );
+    }
+
+    final incidentId = _generateUuidV4();
+    final storagePath = '$userId/$incidentId/incident_photo.jpg';
+    var uploaded = false;
+
+    try {
+      await _client.storage
+          .from(bucketName)
+          .uploadBinary(
+            storagePath,
+            evidencePhoto.bytes,
+            fileOptions: FileOptions(
+              contentType: evidencePhoto.mimeType,
+              cacheControl: '3600',
+              upsert: false,
+            ),
+          )
+          .timeout(AppConfig.telemetryTimeout);
+      uploaded = true;
+
+      final capturedIso = evidencePhoto.capturedAtUtc.toUtc().toIso8601String();
+      final incidentPayload = <String, dynamic>{
+        'id': incidentId,
+        'user_id': userId,
+        'category': category,
+        'title': title.trim(),
+        'description': description.trim(),
+        'severity': severity,
+        'taluka': taluka,
+        'location': location.trim(),
+        'supporting_info': supportingInfo.trim(),
+        'latitude': evidencePhoto.latitude,
+        'longitude': evidencePhoto.longitude,
+        'location_accuracy_meters': evidencePhoto.accuracyMeters,
+        'is_geo_verified': evidencePhoto.isGeoVerified,
+        'photo_path': storagePath,
+        'photo_captured_at': capturedIso,
+        'submitted_by': submittedBy.trim().isEmpty ? 'Citizen' : submittedBy.trim(),
+        'status': 'pending_review',
+      };
+
+      final inserted = await _client
+          .from('incidents')
+          .insert(incidentPayload)
+          .select()
+          .single()
+          .timeout(AppConfig.requestTimeout);
+
+      await _client
+          .from('incident_evidence')
+          .insert(<String, dynamic>{
+            'incident_id': incidentId,
+            'user_id': userId,
+            'storage_path': storagePath,
+            'latitude': evidencePhoto.latitude,
+            'longitude': evidencePhoto.longitude,
+            'location_accuracy_meters': evidencePhoto.accuracyMeters,
+            'captured_at': capturedIso,
+            'is_geo_verified': evidencePhoto.isGeoVerified,
+          })
+          .timeout(AppConfig.requestTimeout);
+
+      final signedUrl = await _createSignedUrl(storagePath);
+      return IncidentReport.fromSupabase(inserted, photoSignedUrl: signedUrl);
+    } catch (err) {
+      if (uploaded) {
+        try {
+          await _client.storage.from(bucketName).remove([storagePath]);
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  void Function() subscribeToMyIncidents({
+    required String userId,
+    required void Function() onChanged,
+  }) {
+    if (userId.trim().isEmpty) return () {};
+    try {
+      final channel = _client
+          .channel('public:incidents:$userId')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'incidents',
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'user_id',
+              value: userId,
+            ),
+            callback: (_) => onChanged(),
+          )
+          .subscribe();
+
+      return () {
+        unawaited(_client.removeChannel(channel));
+      };
+    } catch (_) {
+      return () {};
+    }
+  }
+
+  Future<String> _createSignedUrl(String storagePath) async {
+    if (storagePath.isEmpty) return '';
+    try {
+      return await _client.storage
+          .from(bucketName)
+          .createSignedUrl(storagePath, 3600)
+          .timeout(AppConfig.requestTimeout);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static String _generateUuidV4() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int b) => b.toRadixString(16).padLeft(2, '0');
+    return '${hex(bytes[0])}${hex(bytes[1])}${hex(bytes[2])}${hex(bytes[3])}-'
+        '${hex(bytes[4])}${hex(bytes[5])}-'
+        '${hex(bytes[6])}${hex(bytes[7])}-'
+        '${hex(bytes[8])}${hex(bytes[9])}-'
+        '${hex(bytes[10])}${hex(bytes[11])}${hex(bytes[12])}${hex(bytes[13])}${hex(bytes[14])}${hex(bytes[15])}';
+  }
+}

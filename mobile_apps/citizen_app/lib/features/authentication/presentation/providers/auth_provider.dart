@@ -355,6 +355,42 @@ class AuthProvider extends ChangeNotifier {
     }
   }
 
+  /// Updates permitted citizen profile fields (name, phone, taluka, shopName).
+  /// Role changes are never permitted from client-side updates.
+  Future<bool> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
+  }) async {
+    if (_isBusy) return false;
+    _isBusy = true;
+    _errorMessage = null;
+    _infoMessage = null;
+    _lastErrorType = null;
+    notifyListeners();
+
+    try {
+      final updated = await _repository.updateProfile(
+        fullName: fullName,
+        phone: phone,
+        taluka: taluka,
+        shopName: shopName,
+      );
+      _currentUser = updated;
+      _infoMessage = 'Profile updated and synced.';
+      return true;
+    } catch (err) {
+      final mapped = AuthErrorMapper.fromError(err);
+      _errorMessage = mapped.message;
+      _lastErrorType = mapped.type;
+      return false;
+    } finally {
+      _isBusy = false;
+      notifyListeners();
+    }
+  }
+
   /// Resends the signup verification email for [email] (or pending email).
   Future<bool> resendVerificationEmail({String? email}) async {
     final target = (email ?? _pendingVerificationEmail ?? '').trim();

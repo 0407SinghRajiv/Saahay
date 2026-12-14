@@ -1,5 +1,3 @@
-import 'package:flutter/foundation.dart';
-
 /// Environment and security configuration for SAHAAY Citizen App.
 ///
 /// Mirrors the existing website Supabase configuration (`frontend/.env.example`)
@@ -17,16 +15,19 @@ abstract final class AppConfig {
         'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhxamltemNqZmJtbHJsdmdsZ292Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk1NzEyMjQsImV4cCI6MjEwNTE0NzIyNH0.Ycd1NIHwyOHpqp-S4LesT_Jnthe7joWXHARQfLugqbM',
   );
 
+  /// Default production SAHAAY FastAPI backend hosted on Render.
+  static const String defaultLiveApiBaseUrl =
+      'https://sahaay-backend-eofb.onrender.com';
+
   static const String _envApiBaseUrl = String.fromEnvironment(
     'SAHAAY_API_BASE_URL',
-    defaultValue: '',
+    defaultValue: defaultLiveApiBaseUrl,
   );
 
   /// Resolves the SAHAAY FastAPI backend base URL.
   ///
   /// Uses `SAHAAY_API_BASE_URL` when supplied via `--dart-define`; otherwise
-  /// targets the local FastAPI gateway (`10.0.2.2:8000` on Android emulator,
-  /// `127.0.0.1:8000` on desktop/web) matching `frontend/vite.citizen.config.js`.
+  /// targets the live Render deployment (`defaultLiveApiBaseUrl`).
   static String get apiBaseUrl {
     final trimmed = _envApiBaseUrl.trim();
     if (trimmed.isNotEmpty) {
@@ -34,26 +35,35 @@ abstract final class AppConfig {
           ? trimmed.substring(0, trimmed.length - 1)
           : trimmed;
     }
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return 'http://10.0.2.2:8000';
-    }
-    return 'http://127.0.0.1:8000';
+    return defaultLiveApiBaseUrl;
   }
 
-  /// Whether [apiBaseUrl] points to a local development host.
-  static bool get isLocalDevBackend {
-    final uri = Uri.tryParse(apiBaseUrl);
+  /// Whether [apiBaseUrl] points to a local or private LAN development host.
+  static bool get isLocalDevBackend => isLocalOrPrivateUri(Uri.tryParse(apiBaseUrl));
+
+  /// Checks if [uri] targets localhost, Android emulator host, or RFC1918 LAN IP.
+  static bool isLocalOrPrivateUri(Uri? uri) {
     if (uri == null) return false;
-    return uri.host == 'localhost' ||
-        uri.host == '127.0.0.1' ||
-        uri.host == '10.0.2.2';
+    final host = uri.host.toLowerCase();
+    if (host == 'localhost' || host == '127.0.0.1' || host == '10.0.2.2') {
+      return true;
+    }
+    if (host.startsWith('192.168.') || host.startsWith('10.')) {
+      return true;
+    }
+    final match172 = RegExp(r'^172\.(\d+)\.').firstMatch(host);
+    if (match172 != null) {
+      final secondOctet = int.tryParse(match172.group(1) ?? '') ?? 0;
+      return secondOctet >= 16 && secondOctet <= 31;
+    }
+    return false;
   }
 
   /// Network request timeout applied to authentication and profile requests.
   static const Duration requestTimeout = Duration(seconds: 15);
 
-  /// Shorter timeout for backend telemetry/weather so the dashboard never stalls.
-  static const Duration telemetryTimeout = Duration(seconds: 8);
+  /// Timeout for FastAPI weather/GloFAS endpoints (allows Render free-tier cold starts).
+  static const Duration telemetryTimeout = Duration(seconds: 45);
 
   /// Minimum cooldown between verification email resend requests.
   static const Duration resendVerificationCooldown = Duration(seconds: 45);

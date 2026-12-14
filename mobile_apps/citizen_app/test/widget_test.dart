@@ -4,12 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:sahaay_citizen/app.dart';
+import 'package:sahaay_citizen/core/config/app_config.dart';
 import 'package:sahaay_citizen/core/constants/app_constants.dart';
 import 'package:sahaay_citizen/core/constants/app_routes.dart';
 import 'package:sahaay_citizen/core/theme/app_colors.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/auth_session_model.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/citizen_user_model.dart';
 import 'package:sahaay_citizen/features/authentication/domain/repositories/auth_repository.dart';
+import 'package:sahaay_citizen/features/authentication/presentation/screens/splash_screen.dart';
 
 class _FakeAuthRepository implements AuthRepository {
   _FakeAuthRepository({
@@ -69,6 +71,24 @@ class _FakeAuthRepository implements AuthRepository {
       isEmailConfirmationRequired: true,
     );
   }
+
+  @override
+  Future<CitizenUser> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
+  }) async =>
+      CitizenUser(
+        id: sampleCitizen.id,
+        email: sampleCitizen.email,
+        fullName: fullName,
+        phone: phone,
+        taluka: taluka,
+        role: sampleCitizen.role,
+        shopName: shopName ?? sampleCitizen.shopName,
+        emailConfirmed: sampleCitizen.emailConfirmed,
+      );
 
   @override
   Future<void> resendVerificationEmail({required String email}) async {}
@@ -293,7 +313,7 @@ void main() {
     await tester.tap(find.byIcon(Icons.notifications_none_rounded));
     await tester.pumpAndSettle();
     expect(find.text('Disaster Alerts'), findsOneWidget);
-    expect(find.text('No active alerts in your area.'), findsOneWidget);
+    expect(find.text('No active alerts in your area'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.arrow_back));
     await tester.pumpAndSettle();
 
@@ -330,5 +350,32 @@ void main() {
     await tester.tap(find.text('Disaster Map'));
     await tester.pumpAndSettle();
     expect(find.text('Monitored Talukas & River Basins'), findsOneWidget);
+  });
+
+  testWidgets(
+      'App defaults to live Render backend and launches directly to Home without SplashScreen',
+      (WidgetTester tester) async {
+    expect(
+      AppConfig.apiBaseUrl,
+      equals('https://sahaay-backend-eofb.onrender.com'),
+    );
+
+    final repo = _FakeAuthRepository(
+      restoreResult: const SessionRestoreResult.authenticated(
+        _FakeAuthRepository.sampleCitizen,
+      ),
+    );
+
+    await tester.pumpWidget(
+      SahaayCitizenApp(
+        authRepository: repo,
+        enableDashboardAutoInit: false,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SplashScreen), findsNothing);
+    expect(find.text('Weather & Flood Watch'), findsOneWidget);
+    expect(find.text('Ramesh Kadam'), findsOneWidget);
   });
 }

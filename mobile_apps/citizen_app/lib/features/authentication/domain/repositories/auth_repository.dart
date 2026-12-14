@@ -1,4 +1,5 @@
 import '../../data/models/auth_session_model.dart';
+import '../../data/models/citizen_user_model.dart';
 
 /// Domain contract for SAHAAY Citizen authentication operations.
 abstract class AuthRepository {
@@ -22,6 +23,13 @@ abstract class AuthRepository {
     required String taluka,
     required String role,
     String shopName = '',
+  });
+
+  Future<CitizenUser> updateProfile({
+    required String fullName,
+    required String phone,
+    required String taluka,
+    String? shopName,
   });
 
   Future<void> resendVerificationEmail({required String email});

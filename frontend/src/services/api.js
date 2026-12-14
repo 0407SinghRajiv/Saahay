@@ -24,6 +24,11 @@ import {
   updateSafeZoneOccupancy
 } from './safeZoneService';
 
+import {
+  fetchSupabaseIncidents,
+  verifySupabaseIncident
+} from './incidentService';
+
 
 // API base: uses VITE_API_BASE_URL when set (e.g. Render backend), otherwise relative path for Vite proxy
 const API = axios.create({
@@ -362,13 +367,22 @@ export const updateLostFoundStatus = async (itemId, status, remarks = '', update
 };
 
 
-// --- DAMAGE PHOTOS & AUDIT ---
+// --- DAMAGE PHOTOS & INCIDENT AUDIT (SUPABASE + BACKEND FALLBACK) ---
 export const fetchDamagePhotos = async (taluka = '') => {
+  let supabaseRows = [];
+  try {
+    supabaseRows = await fetchSupabaseIncidents(taluka);
+  } catch (supabaseErr) {
+    console.warn('Supabase incidents fetch note:', supabaseErr?.message || supabaseErr);
+  }
+
   try {
     const url = taluka ? `/damage-photos?taluka=${encodeURIComponent(taluka)}` : '/damage-photos';
     const res = await API.get(url);
-    return res.data;
+    const backendRows = Array.isArray(res.data) ? res.data : [];
+    return [...supabaseRows, ...backendRows];
   } catch {
+    if (supabaseRows.length > 0) return supabaseRows;
     if (!taluka || taluka === 'all') return INITIAL_DAMAGE_PHOTOS;
     const tLow = taluka.toLowerCase();
     return INITIAL_DAMAGE_PHOTOS.filter(p => p.taluka.toLowerCase() === tLow || p.talukaId === tLow);
@@ -391,6 +405,16 @@ export const createDamagePhoto = async (reportData) => {
 };
 
 export const verifyDamagePhoto = async (photoId, status = 'verified', severity = 'Severe', notes = '', verifiedBy = 'District Disaster Management Authority') => {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(photoId || ''));
+  if (isUuid) {
+    try {
+      return await verifySupabaseIncident(photoId, status, severity, notes, verifiedBy);
+    } catch (supabaseErr) {
+      console.error('Supabase verify incident error:', supabaseErr);
+      throw supabaseErr;
+    }
+  }
+
   try {
     const res = await API.put(`/damage-photos/${encodeURIComponent(photoId)}/verify`, {
       status,

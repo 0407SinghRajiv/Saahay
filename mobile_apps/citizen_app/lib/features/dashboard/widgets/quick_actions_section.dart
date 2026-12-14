@@ -1,23 +1,28 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../widgets/section_header.dart';
 
-/// Emergency quick actions section featuring a prominent SOS distress card
-/// above a clean 2x2 grid for Incident Report, Safe Zone, Disaster Map, and Contacts.
+/// Emergency quick actions section preserving the dark navy SOS hero card
+/// above a compact 2x2 grid for Report Incident, Safe Zone, Disaster Map, and Contacts.
 class QuickActionsSection extends StatelessWidget {
   const QuickActionsSection({
     super.key,
+    required this.sosDescription,
+    required this.emergencyHelplines,
+    required this.helplineSubtitle,
     required this.onOpenSos,
     required this.onOpenReportIncident,
     required this.onOpenSafeZones,
     required this.onOpenDisasterMap,
   });
 
+  final String sosDescription;
+  final Map<String, String> emergencyHelplines;
+  final String helplineSubtitle;
   final VoidCallback onOpenSos;
   final VoidCallback onOpenReportIncident;
   final VoidCallback onOpenSafeZones;
@@ -27,7 +32,10 @@ class QuickActionsSection extends StatelessWidget {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => const _EmergencyContactsSheet(),
+      builder: (ctx) => _EmergencyContactsSheet(
+        helplines: emergencyHelplines,
+        subtitle: helplineSubtitle,
+      ),
     );
   }
 
@@ -40,14 +48,17 @@ class QuickActionsSection extends StatelessWidget {
       children: [
         const SectionHeader(title: 'Emergency Quick Actions'),
         const SizedBox(height: 12),
-        _SosPrimaryActionCard(onOpenSos: onOpenSos),
+        _SosPrimaryActionCard(
+          description: sosDescription,
+          onOpenSos: onOpenSos,
+        ),
         const SizedBox(height: 12),
         GridView(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
             mainAxisSpacing: 12,
             crossAxisSpacing: 12,
-            mainAxisExtent: 124,
+            mainAxisExtent: 100,
           ),
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -72,7 +83,7 @@ class QuickActionsSection extends StatelessWidget {
             ),
             _QuickActionTile(
               title: 'Emergency Contacts',
-              subtitle: '112 / 1077 / NDRF',
+              subtitle: 'Emergency helplines',
               icon: Icons.phone_in_talk_outlined,
               onTap: () => _showEmergencyContacts(context),
             ),
@@ -84,8 +95,12 @@ class QuickActionsSection extends StatelessWidget {
 }
 
 class _SosPrimaryActionCard extends StatelessWidget {
-  const _SosPrimaryActionCard({required this.onOpenSos});
+  const _SosPrimaryActionCard({
+    required this.description,
+    required this.onOpenSos,
+  });
 
+  final String description;
   final VoidCallback onOpenSos;
 
   @override
@@ -111,9 +126,9 @@ class _SosPrimaryActionCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Send an emergency distress alert and view Ratnagiri EOC helplines',
+                  description,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Colors.white.withValues(alpha: 0.82),
+                        color: Colors.white.withValues(alpha: 0.84),
                       ),
                 ),
                 const SizedBox(height: 16),
@@ -122,6 +137,11 @@ class _SosPrimaryActionCard extends StatelessWidget {
                   style: FilledButton.styleFrom(
                     backgroundColor: AppColors.emergencyRed,
                     foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
                   ),
                   icon: const Icon(Icons.sos_rounded, size: 18),
                   label: const Text('SOS Emergency'),
@@ -165,12 +185,17 @@ class _QuickActionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
+    return Material(
+      color: AppColors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+        side: const BorderSide(color: AppColors.border),
+      ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(AppTheme.radiusCard),
+        borderRadius: BorderRadius.circular(AppTheme.radiusInner),
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -178,16 +203,19 @@ class _QuickActionTile extends StatelessWidget {
               Icon(icon, color: AppColors.primaryBlue, size: 20),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     title,
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           color: AppColors.primaryNavy,
+                          fontSize: 13.5,
+                          height: 1.2,
                         ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Text(
                     subtitle,
                     maxLines: 1,
@@ -195,6 +223,7 @@ class _QuickActionTile extends StatelessWidget {
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           fontSize: 12,
                           color: AppColors.textMuted,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                   ),
                 ],
@@ -208,7 +237,13 @@ class _QuickActionTile extends StatelessWidget {
 }
 
 class _EmergencyContactsSheet extends StatelessWidget {
-  const _EmergencyContactsSheet();
+  const _EmergencyContactsSheet({
+    required this.helplines,
+    required this.subtitle,
+  });
+
+  final Map<String, String> helplines;
+  final String subtitle;
 
   Future<void> _dial(BuildContext context, String number) async {
     final cleaned = number.replaceAll(RegExp(r'[^0-9+]'), '');
@@ -246,22 +281,21 @@ class _EmergencyContactsSheet extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              '24x7 Ratnagiri District & National Disaster Helplines',
+              subtitle,
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 16),
             Flexible(
               child: ListView.separated(
                 shrinkWrap: true,
-                itemCount: AppConstants.emergencyHelplines.length,
+                itemCount: helplines.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 8),
                 itemBuilder: (ctx, index) {
-                  final entry =
-                      AppConstants.emergencyHelplines.entries.elementAt(index);
+                  final entry = helplines.entries.elementAt(index);
                   return Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
+                      horizontal: 14,
+                      vertical: 10,
                     ),
                     decoration: BoxDecoration(
                       color: AppColors.surfaceSubtle,

@@ -20,9 +20,7 @@ class SecureHttpClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final uri = request.url;
-    final isLocalhost = uri.host == 'localhost' ||
-        uri.host == '127.0.0.1' ||
-        uri.host == '10.0.2.2';
+    final isLocalhost = AppConfig.isLocalOrPrivateUri(uri);
     if (uri.scheme != 'https' && !(allowInsecureLocalhost && isLocalhost)) {
       throw http.ClientException(
         'Insecure HTTP requests are blocked in production.',

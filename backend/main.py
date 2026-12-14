@@ -69,7 +69,11 @@ app.add_middleware(
 
 # Shared high-performance HTTP client with connection pooling and keep-alive
 client_limits = httpx.Limits(max_keepalive_connections=50, max_connections=100, keepalive_expiry=120.0)
-http_client = httpx.AsyncClient(timeout=8.0, limits=client_limits)
+http_client = httpx.AsyncClient(
+    timeout=12.0,
+    limits=client_limits,
+    headers={"User-Agent": "SAHAAY-Ratnagiri-Backend/2.0"},
+)
 
 # Fast in-memory cache for Open-Meteo responses to guarantee response times < 1-2s (and < 10ms for cached hits)
 WEATHER_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -220,20 +224,32 @@ async def _fetch_single_openmeteo(lat: float, long: float, date_str: Optional[st
         f"&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration"
         f"&past_days=7&forecast_days=7&timezone=Asia%2FKolkata"
     )
-    try:
-        res = await http_client.get(url)
-        if res.status_code == 200:
-            data = res.json()
-            WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": data}
-            return data
-        elif cache_key in WEATHER_CACHE:
-            return WEATHER_CACHE[cache_key]["data"]
-        raise HTTPException(status_code=502, detail="Failed to fetch data from Open-Meteo API")
-    except httpx.HTTPError as err:
-        if cache_key in WEATHER_CACHE:
-            return WEATHER_CACHE[cache_key]["data"]
-        print(f"Open-Meteo API connection error: {err}")
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            res = await http_client.get(url)
+            if res.status_code == 200:
+                data = res.json()
+                WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": data}
+                return data
+            if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+                continue
+        except httpx.HTTPError as err:
+            last_err = err
+            if attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+                continue
+            if cache_key in WEATHER_CACHE:
+                return WEATHER_CACHE[cache_key]["data"]
+            print(f"Open-Meteo API connection error: {err}")
+            raise HTTPException(status_code=504, detail="Weather service network error. Please try again.")
+
+    if cache_key in WEATHER_CACHE:
+        return WEATHER_CACHE[cache_key]["data"]
+    if last_err is not None:
         raise HTTPException(status_code=504, detail="Weather service network error. Please try again.")
+    raise HTTPException(status_code=502, detail="Failed to fetch data from Open-Meteo API")
 
 async def fetch_openmeteo_data(lat: float, long: float, date_str: Optional[str] = None) -> dict:
     """

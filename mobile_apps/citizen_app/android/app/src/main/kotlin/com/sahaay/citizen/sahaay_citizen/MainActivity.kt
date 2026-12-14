@@ -1,6 +1,8 @@
 package com.sahaay.citizen.sahaay_citizen
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -9,6 +11,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -17,6 +20,9 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Hosts Flutter UI and provides hardware-backed Android Keystore AES-256-GCM
  * encrypted storage for authentication tokens and session payloads.
+ *
+ * Keystore and SharedPreferences I/O run on a dedicated background executor so
+ * the Android main UI thread is never blocked during app startup.
  */
 class MainActivity : FlutterActivity() {
     companion object {
@@ -29,66 +35,96 @@ class MainActivity : FlutterActivity() {
         private const val GCM_TAG_LENGTH_BITS = 128
     }
 
+    private val storageExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
-                try {
-                    when (call.method) {
-                        "write" -> {
-                            val key = call.argument<String>("key")
-                            val value = call.argument<String>("value")
-                            if (key.isNullOrBlank() || value == null) {
-                                result.error("INVALID_ARGS", "Key and value are required.", null)
-                            } else {
+                when (call.method) {
+                    "write" -> {
+                        val key = call.argument<String>("key")
+                        val value = call.argument<String>("value")
+                        if (key.isNullOrBlank() || value == null) {
+                            result.error("INVALID_ARGS", "Key and value are required.", null)
+                        } else {
+                            runOffMainThread(result) {
                                 writeEncrypted(key, value)
-                                result.success(null)
+                                null
                             }
                         }
-                        "read" -> {
-                            val key = call.argument<String>("key")
-                            if (key.isNullOrBlank()) {
-                                result.error("INVALID_ARGS", "Key is required.", null)
-                            } else {
-                                result.success(readDecrypted(key))
-                            }
-                        }
-                        "delete" -> {
-                            val key = call.argument<String>("key")
-                            if (key.isNullOrBlank()) {
-                                result.error("INVALID_ARGS", "Key is required.", null)
-                            } else {
-                                prefs().edit().remove(key).commit()
-                                result.success(null)
-                            }
-                        }
-                        "containsKey" -> {
-                            val key = call.argument<String>("key")
-                            if (key.isNullOrBlank()) {
-                                result.success(false)
-                            } else {
-                                result.success(prefs().contains(key))
-                            }
-                        }
-                        "deleteAll" -> {
-                            prefs().edit().clear().commit()
-                            result.success(null)
-                        }
-                        else -> result.notImplemented()
                     }
-                } catch (e: Exception) {
-                    result.error("KEYSTORE_ERROR", "Secure storage operation failed.", null)
+                    "read" -> {
+                        val key = call.argument<String>("key")
+                        if (key.isNullOrBlank()) {
+                            result.error("INVALID_ARGS", "Key is required.", null)
+                        } else {
+                            runOffMainThread(result) { readDecrypted(key) }
+                        }
+                    }
+                    "delete" -> {
+                        val key = call.argument<String>("key")
+                        if (key.isNullOrBlank()) {
+                            result.error("INVALID_ARGS", "Key is required.", null)
+                        } else {
+                            runOffMainThread(result) {
+                                prefs().edit().remove(key).apply()
+                                null
+                            }
+                        }
+                    }
+                    "containsKey" -> {
+                        val key = call.argument<String>("key")
+                        if (key.isNullOrBlank()) {
+                            result.success(false)
+                        } else {
+                            runOffMainThread(result) { prefs().contains(key) }
+                        }
+                    }
+                    "deleteAll" -> {
+                        runOffMainThread(result) {
+                            prefs().edit().clear().apply()
+                            null
+                        }
+                    }
+                    else -> result.notImplemented()
                 }
             }
     }
 
+    override fun onDestroy() {
+        storageExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun runOffMainThread(result: MethodChannel.Result, block: () -> Any?) {
+        storageExecutor.execute {
+            try {
+                val value = block()
+                mainHandler.post { result.success(value) }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    result.error("KEYSTORE_ERROR", "Secure storage operation failed.", null)
+                }
+            }
+        }
+    }
+
     private fun prefs() = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    @Synchronized
     private fun getOrCreateSecretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
+
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
+            cachedSecretKey = existing.secretKey
             return existing.secretKey
         }
 
@@ -107,7 +143,9 @@ class MainActivity : FlutterActivity() {
             .build()
 
         keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        val created = keyGenerator.generateKey()
+        cachedSecretKey = created
+        return created
     }
 
     private fun writeEncrypted(key: String, plainText: String) {
@@ -121,7 +159,7 @@ class MainActivity : FlutterActivity() {
         System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
 
         val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
-        prefs().edit().putString(key, encoded).commit()
+        prefs().edit().putString(key, encoded).apply()
     }
 
     private fun readDecrypted(key: String): String? {

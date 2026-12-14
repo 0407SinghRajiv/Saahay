@@ -54,7 +54,7 @@ class TalukaWeather {
   final double rainfall24hMm;
   final double windSpeedKmh;
   final String observationTime;
-  final DateTime fetchedAt;
+  final DateTime? fetchedAt;
   final String? conditionOverride;
   final List<HourlyForecastPoint> forecast72h;
   final bool isCached;
@@ -107,7 +107,7 @@ class TalukaWeather {
       windSpeedKmh: _toDouble(current['wind_speed']),
       observationTime: (current['time'] ?? '').toString(),
       conditionOverride: current['condition']?.toString(),
-      fetchedAt: fetchedAt ?? DateTime.now(),
+      fetchedAt: isCached ? fetchedAt : (fetchedAt ?? DateTime.now()),
       forecast72h: rawForecast
           .whereType<Map<String, dynamic>>()
           .map(HourlyForecastPoint.fromJson)
@@ -120,7 +120,7 @@ class TalukaWeather {
         'taluka': taluka,
         'lat': lat,
         'long': long,
-        'fetched_at': fetchedAt.toIso8601String(),
+        if (fetchedAt != null) 'fetched_at': fetchedAt!.toIso8601String(),
         'current': {
           'temperature': temperatureC,
           'humidity': humidityPercent,
