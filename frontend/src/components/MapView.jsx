@@ -262,6 +262,89 @@ const createGoogleUserIcon = (gMaps) => {
   };
 };
 
+const getIncidentVisualMeta = (inc) => {
+  const st = String(inc?.status || 'pending_verification').toLowerCase();
+  if (st === 'community_reported' || st === 'unverified') {
+    return {
+      color: '#f97316',
+      badgeBg: '#ffedd5',
+      badgeColor: '#9a3412',
+      label: 'COMMUNITY REPORT • UNVERIFIED',
+      emblem: '!'
+    };
+  }
+  if (st === 'verified') {
+    return {
+      color: '#dc2626',
+      badgeBg: '#fee2e2',
+      badgeColor: '#991b1b',
+      label: inc?.official_warning ? 'VERIFIED OFFICIAL HAZARD' : 'AUTHORITY VERIFIED',
+      emblem: '✓'
+    };
+  }
+  if (st === 'in_progress') {
+    return {
+      color: '#0284c7',
+      badgeBg: '#e0f2fe',
+      badgeColor: '#0369a1',
+      label: 'RESPONSE IN PROGRESS',
+      emblem: '⚙'
+    };
+  }
+  if (st === 'resolved') {
+    return {
+      color: '#16a34a',
+      badgeBg: '#dcfce7',
+      badgeColor: '#166534',
+      label: 'RESOLVED',
+      emblem: '✓'
+    };
+  }
+  return {
+    color: '#64748b',
+    badgeBg: '#f1f5f9',
+    badgeColor: '#334155',
+    label: 'PENDING VERIFICATION',
+    emblem: '⏳'
+  };
+};
+
+const createIncidentPinIcon = (inc) => {
+  const meta = getIncidentVisualMeta(inc);
+  const pulse = inc?.status === 'community_reported'
+    ? `<div style="position:absolute;top:-2px;left:-2px;width:36px;height:36px;border-radius:50%;background:${meta.color}44;animation:userPinPulse 1.6s infinite;pointer-events:none;"></div>`
+    : '';
+  return L.divIcon({
+    html: `
+      <div style="position:relative;width:32px;height:32px;display:flex;align-items:center;justify-content:center;">
+        ${pulse}
+        <div style="width:28px;height:28px;border-radius:50%;background:${meta.color};border:2.5px solid #ffffff;box-shadow:0 3px 8px rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;color:#ffffff;font-weight:900;font-size:13px;">
+          ${meta.emblem}
+        </div>
+      </div>
+    `,
+    className: 'custom-incident-pin',
+    iconSize: [32, 32],
+    iconAnchor: [16, 16],
+    popupAnchor: [0, -16]
+  });
+};
+
+const createGoogleIncidentIcon = (gMaps, inc) => {
+  const meta = getIncidentVisualMeta(inc);
+  const svg = `
+    <svg width="32" height="32" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="16" cy="16" r="14" fill="${meta.color}" stroke="#ffffff" stroke-width="2.5"/>
+      <text x="16" y="21" font-size="14" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-weight="bold">${meta.emblem}</text>
+    </svg>
+  `;
+  return {
+    url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`,
+    scaledSize: gMaps?.Size ? new gMaps.Size(32, 32) : undefined,
+    anchor: gMaps?.Point ? new gMaps.Point(16, 16) : undefined
+  };
+};
+
 export const MapView = ({
   talukas = [],
   selectedTaluka,
@@ -270,6 +353,8 @@ export const MapView = ({
   onSelectTaluka,
   shelters = [],
   resourceTeams = [],
+  incidents = [],
+  onConfirmIncident = null,
   simulationPolygon = null,
   simulationDetails = null,
   mode = 'citizen', // 'citizen' or 'authority'
@@ -298,15 +383,31 @@ export const MapView = ({
   const googleOverlaysRef = useRef([]);
   const googleInfoWindowRef = useRef(null);
 
-  // Expose global taluka select handler for Google Maps InfoWindow buttons
+  // Filter incidents safely: Citizen map NEVER displays pending_verification or rejected reports
+  const mapIncidents = React.useMemo(() => {
+    const publicStatuses = new Set(['community_reported', 'verified', 'in_progress', 'resolved']);
+    return (incidents || []).filter((inc) => {
+      const iLat = Number(inc?.latitude ?? inc?.lat);
+      const iLng = Number(inc?.longitude ?? inc?.long);
+      if (!Number.isFinite(iLat) || !Number.isFinite(iLng)) return false;
+      const st = String(inc?.status || '').toLowerCase();
+      return isAuthority ? st !== 'rejected' : publicStatuses.has(st);
+    });
+  }, [incidents, isAuthority]);
+
+  // Expose global taluka select & community confirm handlers for Google Maps InfoWindow buttons
   useEffect(() => {
     window.__sahaaySelectTaluka = (name) => {
       if (onSelectTaluka) onSelectTaluka(name);
     };
+    window.__sahaayConfirmIncident = (incidentId, voteType) => {
+      if (onConfirmIncident) onConfirmIncident(incidentId, voteType);
+    };
     return () => {
       delete window.__sahaaySelectTaluka;
+      delete window.__sahaayConfirmIncident;
     };
-  }, [onSelectTaluka]);
+  }, [onSelectTaluka, onConfirmIncident]);
 
   // Global auth failure catch for Google Maps
   useEffect(() => {
@@ -670,6 +771,50 @@ export const MapView = ({
 
           googleOverlaysRef.current.push(polygon);
         }
+
+        // 7. RENDER RISK-CLASSIFIED CITIZEN INCIDENT MARKERS
+        mapIncidents.forEach((inc) => {
+          const iLat = Number(inc.latitude ?? inc.lat);
+          const iLng = Number(inc.longitude ?? inc.long);
+          const meta = getIncidentVisualMeta(inc);
+          const marker = new gMaps.Marker({
+            position: { lat: iLat, lng: iLng },
+            map: map,
+            icon: createGoogleIncidentIcon(gMaps, inc),
+            title: `${meta.label}: ${inc.title || inc.category}`
+          });
+
+          const unverifiedNote = inc.status === 'community_reported'
+            ? `<div style="background:#ffedd5;color:#9a3412;padding:4px 6px;border-radius:4px;font-size:10px;font-weight:700;margin-bottom:6px;">⚠️ Unverified citizen report — NOT an official disaster warning.</div>`
+            : '';
+          const staleNote = inc.is_stale
+            ? `<div style="background:#fef3c7;color:#92400e;padding:4px 6px;border-radius:4px;font-size:10px;font-weight:700;margin-bottom:6px;">🕒 Flagged stale — awaiting revalidation</div>`
+            : '';
+          const confirmBtns = onConfirmIncident
+            ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px;">
+                <button onclick="window.__sahaayConfirmIncident('${inc.id}','confirm')" style="background:#ecfdf5;color:#065f46;border:1px solid #86efac;padding:3px 6px;border-radius:4px;font-size:10px;font-weight:700;cursor:pointer;">👍 Confirm (${inc.confirm_count || 0})</button>
+                <button onclick="window.__sahaayConfirmIncident('${inc.id}','worsened')" style="background:#fff7ed;color:#9a3412;border:1px solid #fdba74;padding:3px 6px;border-radius:4px;font-size:10px;font-weight:700;cursor:pointer;">📈 Worsened (${inc.worsened_count || 0})</button>
+                <button onclick="window.__sahaayConfirmIncident('${inc.id}','inaccurate')" style="background:#fef2f2;color:#991b1b;border:1px solid #fca5a5;padding:3px 6px;border-radius:4px;font-size:10px;font-weight:700;cursor:pointer;">⚑ Inaccurate (${inc.inaccurate_count || 0})</button>
+              </div>`
+            : '';
+
+          const contentString = `
+            <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:4px;min-width:210px;max-width:260px;">
+              <span style="display:inline-block;font-size:10px;font-weight:800;background:${meta.badgeBg};color:${meta.badgeColor};padding:2px 6px;border-radius:4px;margin-bottom:4px;">${meta.label}</span>
+              ${unverifiedNote}
+              ${staleNote}
+              <h4 style="font-size:13px;font-weight:800;color:#0f172a;margin:2px 0;">${inc.title || inc.category}</h4>
+              <div style="font-size:11px;color:#475569;margin-bottom:4px;">${inc.taluka} • ${inc.category} (${inc.severity})</div>
+              <p style="font-size:11px;color:#334155;margin:0 0 4px 0;">${inc.description || ''}</p>
+              ${confirmBtns}
+            </div>
+          `;
+          marker.addListener('click', () => {
+            infoWindow.setContent(contentString);
+            infoWindow.open(map, marker);
+          });
+          googleMarkersRef.current.push(marker);
+        });
       })
       .catch((err) => {
         console.warn('Google Maps rendering note:', err);
@@ -686,6 +831,8 @@ export const MapView = ({
     allTalukaData,
     shelters,
     resourceTeams,
+    mapIncidents,
+    onConfirmIncident,
     userLocation,
     simulationPolygon,
     simulationDetails,
@@ -784,6 +931,16 @@ export const MapView = ({
               <span style={{ fontSize: '0.75rem', fontWeight: '700', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
                 🛡️ TEAMS
               </span>
+            )}
+            {mapIncidents.length > 0 && (
+              <>
+                <span style={{ fontSize: '0.72rem', fontWeight: '800', color: '#f97316', display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
+                  🟠 UNVERIFIED COMMUNITY
+                </span>
+                <span style={{ fontSize: '0.72rem', fontWeight: '800', color: '#dc2626', display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
+                  🔴 VERIFIED INCIDENT
+                </span>
+              </>
             )}
           </div>
         </div>
@@ -1112,6 +1269,83 @@ export const MapView = ({
                         <div>Status: <span style={{ color: '#059669', fontWeight: '700' }}>{team.status}</span></div>
                         <div>Cmdr: <strong>{team.commander}</strong></div>
                       </div>
+                    </div>
+                  </Popup>
+                </Marker>
+              );
+            })}
+
+            {/* Risk-Classified Incidents (Community Unverified vs Verified) */}
+            {mapIncidents.map((inc) => {
+              const iLat = Number(inc.latitude ?? inc.lat);
+              const iLng = Number(inc.longitude ?? inc.long);
+              const meta = getIncidentVisualMeta(inc);
+              return (
+                <Marker
+                  key={`inc-${inc.id}`}
+                  position={[iLat, iLng]}
+                  icon={createIncidentPinIcon(inc)}
+                >
+                  <Tooltip direction="top" offset={[0, -16]}>
+                    <div style={{ fontWeight: '800', fontSize: '0.72rem', color: meta.badgeColor }}>
+                      {meta.label}: {inc.title || inc.category}
+                    </div>
+                  </Tooltip>
+                  <Popup className="custom-popup">
+                    <div className="popup-content" style={{ maxWidth: '250px' }}>
+                      <span style={{ display: 'inline-block', fontSize: '0.68rem', fontWeight: '800', background: meta.badgeBg, color: meta.badgeColor, padding: '2px 6px', borderRadius: '4px', marginBottom: '4px' }}>
+                        {meta.label}
+                      </span>
+                      {inc.status === 'community_reported' && (
+                        <div style={{ fontSize: '0.7rem', background: '#ffedd5', color: '#9a3412', padding: '4px 6px', borderRadius: '4px', fontWeight: '700', marginBottom: '4px' }}>
+                          Citizen report (unverified) — NOT an official disaster warning.
+                        </div>
+                      )}
+                      {inc.is_stale && (
+                        <div style={{ fontSize: '0.7rem', background: '#fef3c7', color: '#92400e', padding: '4px 6px', borderRadius: '4px', fontWeight: '700', marginBottom: '4px' }}>
+                          Flagged stale — needs revalidation
+                        </div>
+                      )}
+                      <h4 style={{ fontSize: '0.92rem', fontWeight: '800', color: '#0f172a', margin: '2px 0' }}>
+                        {inc.title || inc.category}
+                      </h4>
+                      <div style={{ fontSize: '0.74rem', color: '#475569', marginBottom: '4px' }}>
+                        {inc.taluka} • {inc.category} ({inc.severity})
+                      </div>
+                      {inc.description && (
+                        <p style={{ fontSize: '0.74rem', color: '#334155', margin: '0 0 6px 0' }}>
+                          {inc.description}
+                        </p>
+                      )}
+                      {inc.photo_url && (
+                        <img
+                          src={inc.photo_url}
+                          alt={inc.title || inc.category}
+                          style={{ width: '100%', height: '84px', objectFit: 'cover', borderRadius: '4px', marginBottom: '6px' }}
+                        />
+                      )}
+                      {onConfirmIncident && ['community_reported', 'verified', 'in_progress'].includes(String(inc.status || '').toLowerCase()) && (
+                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}>
+                          <button
+                            onClick={() => onConfirmIncident(inc.id, 'confirm')}
+                            style={{ background: '#ecfdf5', color: '#065f46', border: '1px solid #86efac', padding: '3px 6px', borderRadius: '4px', fontSize: '0.68rem', fontWeight: '700', cursor: 'pointer' }}
+                          >
+                            👍 Confirm ({inc.confirm_count || 0})
+                          </button>
+                          <button
+                            onClick={() => onConfirmIncident(inc.id, 'worsened')}
+                            style={{ background: '#fff7ed', color: '#9a3412', border: '1px solid #fdba74', padding: '3px 6px', borderRadius: '4px', fontSize: '0.68rem', fontWeight: '700', cursor: 'pointer' }}
+                          >
+                            📈 Worsened ({inc.worsened_count || 0})
+                          </button>
+                          <button
+                            onClick={() => onConfirmIncident(inc.id, 'inaccurate')}
+                            style={{ background: '#fef2f2', color: '#991b1b', border: '1px solid #fca5a5', padding: '3px 6px', borderRadius: '4px', fontSize: '0.68rem', fontWeight: '700', cursor: 'pointer' }}
+                          >
+                            ⚑ Inaccurate ({inc.inaccurate_count || 0})
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </Popup>
                 </Marker>

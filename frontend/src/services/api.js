@@ -26,6 +26,8 @@ import {
 
 import {
   fetchSupabaseIncidents,
+  fetchPublicMapIncidentsSupabase,
+  confirmSupabaseIncident,
   verifySupabaseIncident
 } from './incidentService';
 
@@ -163,7 +165,7 @@ export const verifyAlert = async (alertId, action, adjustedSeverity = null, note
     try {
       const savedAuth = JSON.parse(localStorage.getItem('sahaay_authority_user') || '{}');
       if (savedAuth && savedAuth.role) authorityRole = savedAuth.role;
-    } catch {}
+    } catch { }
 
     const res = await API.post(`/alerts/${encodeURIComponent(alertId)}/verify`, {
       action,
@@ -186,7 +188,7 @@ export const broadcastAlert = async (broadcastData) => {
     try {
       const savedAuth = JSON.parse(localStorage.getItem('sahaay_authority_user') || '{}');
       if (savedAuth && savedAuth.role) authorityRole = savedAuth.role;
-    } catch {}
+    } catch { }
 
     const res = await API.post('/alerts/broadcast', {
       ...broadcastData,
@@ -367,7 +369,7 @@ export const updateLostFoundStatus = async (itemId, status, remarks = '', update
 };
 
 
-// --- DAMAGE PHOTOS & INCIDENT AUDIT (SUPABASE + BACKEND FALLBACK) ---
+// --- DAMAGE PHOTOS & RISK-BASED INCIDENT AUDIT (SUPABASE + BACKEND FALLBACK) ---
 export const fetchDamagePhotos = async (taluka = '') => {
   let supabaseRows = [];
   try {
@@ -376,16 +378,132 @@ export const fetchDamagePhotos = async (taluka = '') => {
     console.warn('Supabase incidents fetch note:', supabaseErr?.message || supabaseErr);
   }
 
+  let queueRows = [];
+  try {
+    const qUrl = taluka ? `/incidents/authority-queue?taluka=${encodeURIComponent(taluka)}` : '/incidents/authority-queue';
+    const qRes = await API.get(qUrl);
+    if (Array.isArray(qRes.data?.incidents)) {
+      queueRows = qRes.data.incidents.map((r) => ({
+        ...r,
+        lat: r.latitude ?? r.lat,
+        long: r.longitude ?? r.long,
+        timestamp: r.created_at || r.timestamp
+      }));
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+
   try {
     const url = taluka ? `/damage-photos?taluka=${encodeURIComponent(taluka)}` : '/damage-photos';
     const res = await API.get(url);
     const backendRows = Array.isArray(res.data) ? res.data : [];
-    return [...supabaseRows, ...backendRows];
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...queueRows, ...supabaseRows, ...backendRows]) {
+      if (item?.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    return merged;
   } catch {
-    if (supabaseRows.length > 0) return supabaseRows;
+    if (queueRows.length > 0 || supabaseRows.length > 0) {
+      return [...queueRows, ...supabaseRows];
+    }
     if (!taluka || taluka === 'all') return INITIAL_DAMAGE_PHOTOS;
     const tLow = taluka.toLowerCase();
     return INITIAL_DAMAGE_PHOTOS.filter(p => p.taluka.toLowerCase() === tLow || p.talukaId === tLow);
+  }
+};
+
+export const fetchPublicMapIncidents = async (taluka = '') => {
+  const byId = new Map();
+  try {
+    const sbRows = await fetchPublicMapIncidentsSupabase(taluka);
+    for (const r of sbRows) {
+      if (r?.id) byId.set(r.id, r);
+    }
+  } catch {
+    // Ignore if Supabase unavailable
+  }
+
+  try {
+    const url = taluka ? `/incidents/map?taluka=${encodeURIComponent(taluka)}` : '/incidents/map';
+    const res = await API.get(url);
+    const apiRows = Array.isArray(res.data?.incidents) ? res.data.incidents : [];
+    for (const r of apiRows) {
+      if (r?.id && !byId.has(r.id)) {
+        byId.set(r.id, {
+          ...r,
+          lat: r.latitude ?? r.lat,
+          long: r.longitude ?? r.long,
+          timestamp: r.created_at || r.timestamp
+        });
+      }
+    }
+  } catch {
+    // Offline/cold start fallback uses Supabase + cached rows
+  }
+  return Array.from(byId.values());
+};
+
+export const confirmIncidentVote = async (incidentId, userId, voteType, note = '') => {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(incidentId || ''));
+  if (isUuid && userId && userId !== 'web-citizen-anon') {
+    try {
+      await confirmSupabaseIncident(incidentId, userId, voteType, note);
+    } catch (err) {
+      if (String(err?.message || '').includes('already')) throw err;
+    }
+  }
+  const res = await API.post(`/incidents/${encodeURIComponent(incidentId)}/confirm`, {
+    user_id: userId || 'web-citizen-anon',
+    vote_type: voteType,
+    note
+  });
+  return res.data;
+};
+
+export const fetchClassificationRules = async () => {
+  const res = await API.get('/incidents/classification-rules');
+  return Array.isArray(res.data?.rules) ? res.data.rules : [];
+};
+
+export const upsertClassificationRule = async (rulePayload) => {
+  const res = await API.put('/incidents/classification-rules', rulePayload);
+  return res.data;
+};
+
+export const verifyIncidentWorkflow = async (
+  incidentId,
+  action = 'verify',
+  severity = null,
+  notes = '',
+  verifiedBy = 'District Disaster Management Authority',
+  role = 'DISTRICT_AUTHORITY'
+) => {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(incidentId || ''));
+  if (isUuid) {
+    return verifySupabaseIncident(incidentId, action, severity, notes, verifiedBy);
+  }
+  try {
+    const res = await API.post(`/incidents/${encodeURIComponent(incidentId)}/verify`, {
+      action,
+      role,
+      verified_by: verifiedBy,
+      severity,
+      notes
+    });
+    return res.data;
+  } catch {
+    return verifyDamagePhoto(
+      incidentId,
+      action === 'reject' ? 'rejected' : action === 'resolve' ? 'resolved' : 'verified',
+      severity,
+      notes,
+      verifiedBy
+    );
   }
 };
 
@@ -480,7 +598,7 @@ export const fetchRiverTelemetry = async (taluka = 'Chiplun', lat, lon, date = n
       const maxDischarges = daily.river_discharge_max || [];
       const warningMark = 50.0;
       const dangerMark = 120.0;
-      
+
       const timeline = dates.map((d, i) => {
         const val = maxDischarges[i] || 0;
         return {
@@ -492,7 +610,7 @@ export const fetchRiverTelemetry = async (taluka = 'Chiplun', lat, lon, date = n
           is_selected_date: d === date
         };
       });
-      
+
       const selectedItem = date ? timeline.find(t => t.date === date) : null;
       const current = selectedItem ? selectedItem.discharge_max_m3s : (timeline[0]?.discharge_max_m3s || 12.0);
       return {

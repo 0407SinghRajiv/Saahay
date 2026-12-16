@@ -35,15 +35,64 @@ abstract class IncidentRepository {
   });
 }
 
+/// Extended incident repository contract for risk-based classification,
+/// public map visibility, community confirmations, and Realtime map updates.
+abstract class RiskWorkflowIncidentRepository {
+  Future<IncidentReport> submitIncidentWithRisk({
+    required String userId,
+    required String submittedBy,
+    required String category,
+    required String title,
+    required String description,
+    required String severity,
+    required String taluka,
+    required String location,
+    required CapturedEvidencePhoto evidencePhoto,
+    String supportingInfo = '',
+    String? clientRequestId,
+    bool threatToSafety = false,
+    bool immediatePublicAwareness = false,
+  });
+
+  Future<List<IncidentReport>> fetchPublicMapIncidents({
+    String? taluka,
+    int limit = 60,
+  });
+
+  Future<void> confirmIncident({
+    required String incidentId,
+    required String userId,
+    required String voteType,
+    String note = '',
+  });
+
+  void Function() subscribeToPublicMapIncidents({
+    required void Function() onChanged,
+  });
+}
+
 /// Supabase-backed incident repository reusing `public.incidents`,
-/// `public.incident_evidence`, and private bucket `incident-evidence`.
-class SupabaseIncidentRepository implements IncidentRepository {
+/// `public.incident_evidence`, `public.incident_confirmations`, and bucket `incident-evidence`.
+class SupabaseIncidentRepository
+    implements IncidentRepository, RiskWorkflowIncidentRepository {
   SupabaseIncidentRepository({SupabaseClient? client})
       : _overrideClient = client;
 
   final SupabaseClient? _overrideClient;
 
   static const String bucketName = 'incident-evidence';
+  static const List<String> criticalDisasterCategories = [
+    'Rising Floodwater',
+    'River Overflow',
+    'Residential Flooding',
+    'Landslide',
+    'Severe Waterlogging',
+    'Submerged Bridges',
+    'Flood-Related Road Blockage',
+    'Bridge Damage',
+    'Fallen Electric Pole',
+  ];
+
   static const List<String> categories = [
     'Waterlogging',
     'Road Blocked',
@@ -51,6 +100,17 @@ class SupabaseIncidentRepository implements IncidentRepository {
     'Bridge Damage',
     'Power Outage',
     'Potholes',
+    'Rising Floodwater',
+    'River Overflow',
+    'Residential Flooding',
+    'Severe Waterlogging',
+    'Submerged Bridges',
+    'Flood-Related Road Blockage',
+    'Fallen Electric Pole',
+    'Broken Streetlights',
+    'Minor Road Damage',
+    'General Maintenance',
+    'Non-Critical Obstruction',
   ];
 
   SupabaseClient get _client => _overrideClient ?? Supabase.instance.client;
@@ -102,6 +162,37 @@ class SupabaseIncidentRepository implements IncidentRepository {
     required CapturedEvidencePhoto evidencePhoto,
     String supportingInfo = '',
     String? clientRequestId,
+  }) {
+    return submitIncidentWithRisk(
+      userId: userId,
+      submittedBy: submittedBy,
+      category: category,
+      title: title,
+      description: description,
+      severity: severity,
+      taluka: taluka,
+      location: location,
+      evidencePhoto: evidencePhoto,
+      supportingInfo: supportingInfo,
+      clientRequestId: clientRequestId,
+    );
+  }
+
+  @override
+  Future<IncidentReport> submitIncidentWithRisk({
+    required String userId,
+    required String submittedBy,
+    required String category,
+    required String title,
+    required String description,
+    required String severity,
+    required String taluka,
+    required String location,
+    required CapturedEvidencePhoto evidencePhoto,
+    String supportingInfo = '',
+    String? clientRequestId,
+    bool threatToSafety = false,
+    bool immediatePublicAwareness = false,
   }) async {
     if (userId.trim().isEmpty) {
       throw StateError('Authentication required to submit an incident.');
@@ -137,6 +228,7 @@ class SupabaseIncidentRepository implements IncidentRepository {
       uploaded = true;
 
       final capturedIso = evidencePhoto.capturedAtUtc.toUtc().toIso8601String();
+      // DB BEFORE INSERT trigger evaluates risk classification rules & sets authoritative status.
       final incidentPayload = <String, dynamic>{
         'id': incidentId,
         'user_id': userId,
@@ -154,7 +246,8 @@ class SupabaseIncidentRepository implements IncidentRepository {
         'photo_path': storagePath,
         'photo_captured_at': capturedIso,
         'submitted_by': submittedBy.trim().isEmpty ? 'Citizen' : submittedBy.trim(),
-        'status': 'pending_review',
+        'threat_to_safety': threatToSafety,
+        'immediate_public_awareness': immediatePublicAwareness,
         if (trimmedReqId != null && trimmedReqId.isNotEmpty)
           'client_request_id': trimmedReqId,
       };
@@ -211,6 +304,89 @@ class SupabaseIncidentRepository implements IncidentRepository {
         } catch (_) {}
       }
       rethrow;
+    }
+  }
+
+  @override
+  Future<List<IncidentReport>> fetchPublicMapIncidents({
+    String? taluka,
+    int limit = 60,
+  }) async {
+    final safeLimit = limit.clamp(1, 100);
+    dynamic query = _client
+        .from('incidents')
+        .select('*')
+        .inFilter('status', const ['community_reported', 'verified', 'in_progress', 'resolved']);
+    if (taluka != null && taluka.trim().isNotEmpty && taluka.trim().toLowerCase() != 'all') {
+      query = query.eq('taluka', taluka.trim());
+    }
+    final rows = await query
+        .order('created_at', ascending: false)
+        .limit(safeLimit)
+        .timeout(AppConfig.requestTimeout);
+    final list = (rows as List<dynamic>).whereType<Map<String, dynamic>>().toList();
+    return Future.wait(
+      list.map((row) async {
+        final photoPath = (row['photo_path'] ?? '').toString().trim();
+        final signedUrl = await _createSignedUrl(photoPath);
+        return IncidentReport.fromSupabase(row, photoSignedUrl: signedUrl);
+      }),
+    );
+  }
+
+  @override
+  Future<void> confirmIncident({
+    required String incidentId,
+    required String userId,
+    required String voteType,
+    String note = '',
+  }) async {
+    if (userId.trim().isEmpty) {
+      throw StateError('Authentication required to confirm an incident.');
+    }
+    try {
+      await _client
+          .from('incident_confirmations')
+          .insert(<String, dynamic>{
+            'incident_id': incidentId,
+            'user_id': userId.trim(),
+            'vote_type': voteType.trim().toLowerCase(),
+            'note': note.trim(),
+          })
+          .timeout(AppConfig.requestTimeout);
+    } on PostgrestException catch (pgErr) {
+      if (pgErr.code == '23505') {
+        throw StateError('You have already submitted feedback for this report.');
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  void Function() subscribeToPublicMapIncidents({
+    required void Function() onChanged,
+  }) {
+    try {
+      final channel = _client
+          .channel('public:incidents:map')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'incidents',
+            callback: (_) => onChanged(),
+          )
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'incident_confirmations',
+            callback: (_) => onChanged(),
+          )
+          .subscribe();
+      return () {
+        unawaited(_client.removeChannel(channel));
+      };
+    } catch (_) {
+      return () {};
     }
   }
 

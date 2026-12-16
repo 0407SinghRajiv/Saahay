@@ -22,9 +22,12 @@ import {
   predictRisk,
   fetchAllTalukaData,
   fetchActiveAlerts,
-  fetchShelters
+  fetchShelters,
+  fetchPublicMapIncidents,
+  confirmIncidentVote
 } from '../../services/api';
 import { subscribeToSafeZones } from '../../services/safeZoneService';
+import { subscribeToPublicIncidents } from '../../services/incidentService';
 import { supabase, signOutCitizen } from '../../services/supabaseClient';
 import { useGeolocation } from '../../hooks/useGeolocation';
 import { Navigation, ShieldAlert, Waves, Search, ArrowRight } from 'lucide-react';
@@ -51,6 +54,8 @@ export function CitizenApp() {
   const [allTalukaData, setAllTalukaData] = useState({});
   const [activeAlerts, setActiveAlerts] = useState([]);
   const [shelters, setShelters] = useState([]);
+  const [publicIncidents, setPublicIncidents] = useState([]);
+  const [votedIncidentKeys, setVotedIncidentKeys] = useState({});
   const [isSOSOpen, setIsSOSOpen] = useState(false);
   const [isEvacOpen, setIsEvacOpen] = useState(false);
 
@@ -189,10 +194,11 @@ export function CitizenApp() {
     const initCitizenPortal = async () => {
       try {
         setLoading(true);
-        const [talukaList, alertsList, shelterList] = await Promise.all([
+        const [talukaList, alertsList, shelterList, incidentsList] = await Promise.all([
           fetchTalukas().catch(() => null),
           fetchActiveAlerts().catch(() => []),
-          fetchShelters('', true).catch(() => [])
+          fetchShelters('', true).catch(() => []),
+          fetchPublicMapIncidents().catch(() => [])
         ]);
 
         const currentTalukas = talukaList && talukaList.length > 0 ? talukaList : talukas;
@@ -201,6 +207,7 @@ export function CitizenApp() {
         }
         setActiveAlerts(alertsList);
         setShelters(shelterList);
+        setPublicIncidents(incidentsList);
 
         const initialBatch = await fetchAllTalukaData(currentTalukas, selectedDate);
         setAllTalukaData(initialBatch);
@@ -232,10 +239,41 @@ export function CitizenApp() {
       }
     });
 
+    // Realtime listener for risk-classified citizen & verified incidents
+    const unsubscribeIncidents = subscribeToPublicIncidents(async () => {
+      try {
+        const liveIncidents = await fetchPublicMapIncidents();
+        setPublicIncidents(liveIncidents);
+      } catch (err) {
+        console.error('Realtime incident map update error:', err);
+      }
+    });
+
     return () => {
       if (unsubscribeSafeZones) unsubscribeSafeZones();
+      if (unsubscribeIncidents) unsubscribeIncidents();
     };
   }, [loadTalukaData, selectedDate]);
+
+  const handleConfirmIncident = useCallback(async (incidentId, voteType) => {
+    const key = `${incidentId}:${voteType}`;
+    if (votedIncidentKeys[key]) return;
+    const uid = currentUser?.id || 'web-citizen-anon';
+    try {
+      const res = await confirmIncidentVote(incidentId, uid, voteType);
+      setVotedIncidentKeys((prev) => ({ ...prev, [key]: true }));
+      if (res?.incident) {
+        setPublicIncidents((prev) =>
+          prev.map((item) => (item.id === incidentId ? { ...item, ...res.incident } : item))
+        );
+      } else {
+        const refreshed = await fetchPublicMapIncidents();
+        setPublicIncidents(refreshed);
+      }
+    } catch (err) {
+      console.warn('Community confirmation feedback note:', err?.message || err);
+    }
+  }, [votedIncidentKeys, currentUser]);
 
   const handleSelectTaluka = (name) => {
     setSelectedTaluka(name);
@@ -540,6 +578,8 @@ export function CitizenApp() {
                       userLocation={userLocation}
                       onSelectTaluka={handleSelectTaluka}
                       shelters={shelters}
+                      incidents={publicIncidents}
+                      onConfirmIncident={handleConfirmIncident}
                       simulationPolygon={activeSimulation.polygon}
                       simulationDetails={activeSimulation.details}
                       mode="citizen"
@@ -751,6 +791,8 @@ export function CitizenApp() {
                     userLocation={userLocation}
                     onSelectTaluka={handleSelectTaluka}
                     shelters={shelters}
+                    incidents={publicIncidents}
+                    onConfirmIncident={handleConfirmIncident}
                     simulationPolygon={activeSimulation.polygon}
                     simulationDetails={activeSimulation.details}
                     mode="citizen"

@@ -9,6 +9,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/geo_utils.dart';
 import '../../../core/utils/responsive_utils.dart';
+import '../../../models/incident_report_model.dart';
 import '../../../models/safe_zone_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../widgets/offline_sync_banner.dart';
@@ -28,6 +29,7 @@ class DisasterMapScreen extends StatefulWidget {
 
 class _DisasterMapScreenState extends State<DisasterMapScreen> {
   final MapController _mapController = MapController();
+  String _incidentFilter = 'all';
 
   @override
   void initState() {
@@ -35,14 +37,14 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final provider = context.read<CitizenAppProvider>();
-      if (provider.mapOverviewState == DataLoadState.idle &&
-          provider.enableAutoInit) {
+      if (!provider.enableAutoInit) return;
+      if (provider.mapOverviewState == DataLoadState.idle) {
         provider.loadMapOverview();
       }
-      if (provider.sheltersState == DataLoadState.idle &&
-          provider.enableAutoInit) {
+      if (provider.sheltersState == DataLoadState.idle) {
         provider.loadShelters();
       }
+      provider.loadPublicMapIncidents();
     });
   }
 
@@ -170,6 +172,194 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     );
   }
 
+  (Color, Color) _incidentStatusStyle(String status) {
+    return switch (status.toLowerCase()) {
+      'community_reported' || 'unverified' => (
+        AppColors.warningOrange,
+        AppColors.warningOrangeSoft,
+      ),
+      'verified' => (AppColors.emergencyRed, AppColors.emergencyRedSoft),
+      'in_progress' => (AppColors.primaryBlue, AppColors.primaryBlueSoft),
+      'resolved' => (AppColors.safeGreen, AppColors.safeGreenSoft),
+      _ => (AppColors.textMuted, AppColors.surfaceSubtle),
+    };
+  }
+
+  void _showIncidentSheet(
+    BuildContext context,
+    CitizenAppProvider provider,
+    IncidentReport incident,
+  ) {
+    final (statusColor, statusSoft) = _incidentStatusStyle(incident.status);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final current = provider.publicMapIncidents.firstWhere(
+            (i) => i.id == incident.id,
+            orElse: () => incident,
+          );
+          final myVote = provider.myVoteForIncident(current.id);
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    StatusBadge(
+                      label: current.statusDisplayLabel,
+                      color: statusColor,
+                      backgroundColor: statusSoft,
+                      showDot: true,
+                    ),
+                    StatusBadge(
+                      label: '${current.severity} • ${current.category}',
+                      color: AppColors.primaryNavy,
+                      backgroundColor: AppColors.surfaceSubtle,
+                    ),
+                    if (current.isStale)
+                      const StatusBadge(
+                        label: 'Stale • Needs Revalidation',
+                        color: AppColors.warningOrange,
+                        backgroundColor: AppColors.warningOrangeSoft,
+                      ),
+                  ],
+                ),
+                if (current.isCommunityUnverified) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.warningOrangeSoft,
+                      borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+                    ),
+                    child: Text(
+                      'Citizen-submitted report — NOT an official disaster warning. Authorities have been alerted for verification.',
+                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: AppColors.warningOrange,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Text(
+                  current.title.isNotEmpty ? current.title : current.category,
+                  style: Theme.of(ctx).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${current.taluka} • ${current.locationNote.isNotEmpty ? current.locationNote : "GPS Verified"} • ${current.reportedAtLabel}',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+                if (current.description.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    current.description,
+                    style: Theme.of(ctx).textTheme.bodyMedium,
+                  ),
+                ],
+                if (current.photoSignedUrl.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+                    child: Image.network(
+                      current.photoSignedUrl,
+                      height: 130,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Text(
+                  'Community Verification',
+                  style: Theme.of(ctx).textTheme.labelMedium,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: myVote == 'confirm'
+                          ? null
+                          : () async {
+                              try {
+                                await provider.confirmPublicIncident(
+                                  incidentId: current.id,
+                                  voteType: 'confirm',
+                                );
+                                setSheetState(() {});
+                              } catch (err) {
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(content: Text(err.toString())),
+                                );
+                              }
+                            },
+                      icon: const Icon(Icons.thumb_up_alt_outlined, size: 16),
+                      label: Text('Confirm (${current.confirmCount})'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: myVote == 'worsened'
+                          ? null
+                          : () async {
+                              try {
+                                await provider.confirmPublicIncident(
+                                  incidentId: current.id,
+                                  voteType: 'worsened',
+                                  note: 'Reported worsening hazard on ground',
+                                );
+                                setSheetState(() {});
+                              } catch (err) {
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(content: Text(err.toString())),
+                                );
+                              }
+                            },
+                      icon: const Icon(Icons.trending_up_rounded, size: 16),
+                      label: Text('Worsened (${current.worsenedCount})'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: myVote == 'inaccurate'
+                          ? null
+                          : () async {
+                              try {
+                                await provider.confirmPublicIncident(
+                                  incidentId: current.id,
+                                  voteType: 'inaccurate',
+                                  note: 'Citizen flagged inaccurate report',
+                                );
+                                setSheetState(() {});
+                              } catch (err) {
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(content: Text(err.toString())),
+                                );
+                              }
+                            },
+                      icon: const Icon(Icons.flag_outlined, size: 16),
+                      label: Text('Inaccurate (${current.inaccurateCount})'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   bool get _isWidgetTest =>
       WidgetsBinding.instance.runtimeType.toString().contains('Test');
 
@@ -179,6 +369,17 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     final selected = GeoUtils.findTaluka(provider.selectedTaluka);
     final overviews = provider.talukaOverviews;
     final shelters = provider.safeZones;
+    final allPublicIncidents = provider.publicMapIncidents;
+    final filteredIncidents = allPublicIncidents.where((inc) {
+      if (_incidentFilter == 'community_reported') {
+        return inc.status.toLowerCase() == 'community_reported';
+      }
+      if (_incidentFilter == 'verified') {
+        return inc.status.toLowerCase() == 'verified' ||
+            inc.status.toLowerCase() == 'in_progress';
+      }
+      return true;
+    }).toList();
     final userLat = provider.currentLat;
     final userLng = provider.currentLong;
 
@@ -196,6 +397,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
             onPressed: () {
               provider.loadMapOverview(force: true);
               provider.loadShelters(force: true);
+              provider.loadPublicMapIncidents(force: true);
             },
             icon: const Icon(
               Icons.refresh_rounded,
@@ -211,6 +413,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
             await Future.wait([
               provider.loadMapOverview(force: true),
               provider.loadShelters(force: true),
+              provider.loadPublicMapIncidents(force: true),
             ]);
           },
           child: SingleChildScrollView(
@@ -324,6 +527,53 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                                           ),
                                         );
                                       }),
+                                      ...filteredIncidents
+                                          .where((inc) =>
+                                              inc.latitude != null &&
+                                              inc.longitude != null)
+                                          .map((inc) {
+                                        final (pinColor, _) =
+                                            _incidentStatusStyle(inc.status);
+                                        final iconData = inc.isCommunityUnverified
+                                            ? Icons.campaign_rounded
+                                            : (inc.status.toLowerCase() == 'resolved'
+                                                ? Icons.check_circle_rounded
+                                                : Icons.verified_rounded);
+                                        return Marker(
+                                          point: LatLng(
+                                            inc.latitude!,
+                                            inc.longitude!,
+                                          ),
+                                          width: 36,
+                                          height: 36,
+                                          child: Tooltip(
+                                            message:
+                                                '${inc.statusDisplayLabel}: ${inc.title}',
+                                            child: GestureDetector(
+                                              onTap: () => _showIncidentSheet(
+                                                context,
+                                                provider,
+                                                inc,
+                                              ),
+                                              child: Container(
+                                                decoration: BoxDecoration(
+                                                  color: pinColor,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 2,
+                                                  ),
+                                                ),
+                                                child: Icon(
+                                                  iconData,
+                                                  color: Colors.white,
+                                                  size: 18,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }),
                                       if (userLat != null && userLng != null)
                                         Marker(
                                           point: LatLng(userLat, userLng),
@@ -416,6 +666,80 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                       ],
                     ),
                   ),
+                  const SizedBox(height: 20),
+                  SectionHeader(
+                    title:
+                        'Community & Verified Incidents (${filteredIncidents.length})',
+                    actionLabel: 'Refresh',
+                    onActionTap: () =>
+                        provider.loadPublicMapIncidents(force: true),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: Text('All (${allPublicIncidents.length})'),
+                        selected: _incidentFilter == 'all',
+                        onSelected: (_) =>
+                            setState(() => _incidentFilter = 'all'),
+                      ),
+                      ChoiceChip(
+                        label: const Text('Unverified Community'),
+                        selected: _incidentFilter == 'community_reported',
+                        onSelected: (_) => setState(
+                            () => _incidentFilter = 'community_reported'),
+                      ),
+                      ChoiceChip(
+                        label: const Text('Authority Verified'),
+                        selected: _incidentFilter == 'verified',
+                        onSelected: (_) =>
+                            setState(() => _incidentFilter = 'verified'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  if (filteredIncidents.isEmpty)
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Text(
+                          'No active community or verified hazards reported on the map right now.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    )
+                  else
+                    ...filteredIncidents.take(8).map((inc) {
+                      final (badgeColor, badgeSoft) =
+                          _incidentStatusStyle(inc.status);
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Card(
+                          child: ListTile(
+                            onTap: () =>
+                                _showIncidentSheet(context, provider, inc),
+                            title: Text(
+                              inc.title.isNotEmpty ? inc.title : inc.category,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '${inc.taluka} • ${inc.category} (${inc.severity}) • Confirm ${inc.confirmCount} • Inaccurate ${inc.inaccurateCount}',
+                            ),
+                            trailing: StatusBadge(
+                              label: inc.isCommunityUnverified
+                                  ? 'Community Unverified'
+                                  : inc.statusDisplayLabel,
+                              color: badgeColor,
+                              backgroundColor: badgeSoft,
+                              showDot: true,
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
                   const SizedBox(height: 20),
                   SectionHeader(
                     title: 'Monitored Talukas & River Basins',

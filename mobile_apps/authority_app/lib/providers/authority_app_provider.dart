@@ -81,6 +81,8 @@ class AuthorityAppProvider extends ChangeNotifier {
   late List<AuthorityAlert> _alerts;
   late List<RescueTeam> _rescueTeams;
   late List<SafeZoneAdmin> _safeZones;
+  List<Map<String, dynamic>> _authorityNotifications = const [];
+  List<Map<String, dynamic>> _classificationRules = const [];
 
   AuthorityConnectivityService get connectivity => _connectivity;
   AuthoritySyncEngine get syncEngine => _syncEngine;
@@ -101,12 +103,36 @@ class AuthorityAppProvider extends ChangeNotifier {
   List<AuthorityAlert> get alerts => List.unmodifiable(_alerts);
   List<RescueTeam> get rescueTeams => List.unmodifiable(_rescueTeams);
   List<SafeZoneAdmin> get safeZones => List.unmodifiable(_safeZones);
+  List<Map<String, dynamic>> get authorityNotifications =>
+      List.unmodifiable(_authorityNotifications);
+  List<Map<String, dynamic>> get classificationRules =>
+      List.unmodifiable(_classificationRules);
 
   int get pendingSosCount =>
       _sosTickets.where((s) => s.status == SosTicketStatus.pending).length;
 
   int get openIncidentsCount =>
-      _incidents.where((i) => i.status != IncidentStatus.resolved).length;
+      _incidents
+          .where((i) =>
+              i.status != IncidentStatus.resolved &&
+              i.status != IncidentStatus.rejected)
+          .length;
+
+  int get criticalUnverifiedCount =>
+      _incidents.where((i) => i.status == IncidentStatus.communityReported).length;
+
+  int get pendingVerificationCount =>
+      _incidents.where((i) => i.isPendingReview).length;
+
+  int get staleIncidentsCount => _incidents.where((i) => i.isStale).length;
+
+  String get _resolvedAuthorityRole {
+    final lower = _profile.role.toLowerCase();
+    if (lower.contains('district') || lower.contains('ddmo') || lower.contains('admin')) {
+      return 'DISTRICT_AUTHORITY';
+    }
+    return 'TALUKA_AUTHORITY';
+  }
 
   int get totalAvailableBeds =>
       _safeZones.fold<int>(0, (sum, z) => sum + z.availableBeds);
@@ -195,6 +221,13 @@ class AuthorityAppProvider extends ChangeNotifier {
           .map((m) => RescueTeam.fromJson(Map<String, dynamic>.from(m)))
           .toList();
     }
+    final incRaw = map['incidents'];
+    if (incRaw is List && incRaw.isNotEmpty) {
+      _incidents = incRaw
+          .whereType<Map>()
+          .map((m) => IncidentTicket.fromJson(Map<String, dynamic>.from(m)))
+          .toList();
+    }
   }
 
   Future<void> _saveDashboardCache() async {
@@ -204,6 +237,7 @@ class AuthorityAppProvider extends ChangeNotifier {
       'sosTickets': _sosTickets.map((s) => s.toJson()).toList(),
       'safeZones': _safeZones.map((z) => z.toJson()).toList(),
       'rescueTeams': _rescueTeams.map((t) => t.toJson()).toList(),
+      'incidents': _incidents.map((i) => i.toJson()).toList(),
     };
     await _db.putCache(
       key: _cacheKeyDashboard,
@@ -228,10 +262,27 @@ class AuthorityAppProvider extends ChangeNotifier {
         if (bundle.sosTickets.isNotEmpty) _sosTickets = bundle.sosTickets;
         if (bundle.shelters.isNotEmpty) _safeZones = bundle.shelters;
         if (bundle.rescueTeams.isNotEmpty) _rescueTeams = bundle.rescueTeams;
+        if (bundle.incidents.isNotEmpty) _incidents = bundle.incidents;
+        if (bundle.authorityNotifications.isNotEmpty) {
+          _authorityNotifications = bundle.authorityNotifications;
+        }
         _lastSyncAt = DateTime.now();
         _isShowingCached = false;
         _connectivity.reportNetworkSuccess();
         await _saveDashboardCache();
+      }
+      final queueData = await _apiService.fetchAuthorityIncidentQueue();
+      if (queueData != null) {
+        final qIncidents = ((queueData['incidents'] as List?) ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(IncidentTicket.fromJson)
+            .toList();
+        if (qIncidents.isNotEmpty) _incidents = qIncidents;
+        final qNotifs = ((queueData['notifications'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((n) => Map<String, dynamic>.from(n))
+            .toList();
+        if (qNotifs.isNotEmpty) _authorityNotifications = qNotifs;
       }
     } catch (err) {
       _lastError = err.toString();
@@ -313,11 +364,98 @@ class AuthorityAppProvider extends ChangeNotifier {
     );
   }
 
-  void updateIncidentStatus(String id, IncidentStatus newStatus) {
-    _incidents = _incidents
-        .map((t) => t.id == id ? t.copyWith(status: newStatus) : t)
-        .toList();
+  Future<void> updateIncidentStatus(String id, IncidentStatus newStatus) async {
+    final action = switch (newStatus) {
+      IncidentStatus.verified => 'verify',
+      IncidentStatus.rejected => 'reject',
+      IncidentStatus.inProgress => 'in_progress',
+      IncidentStatus.resolved => 'resolve',
+      _ => 'revalidate',
+    };
+    await verifyIncidentAction(incidentId: id, action: action);
+  }
+
+  /// Authority verification / triage workflow (`verify`, `reject`, `escalate`,
+  /// `resolve`, `in_progress`, `revalidate`) with offline command queuing & audit log.
+  Future<void> verifyIncidentAction({
+    required String incidentId,
+    required String action,
+    String notes = '',
+    String? severity,
+  }) async {
+    final cleanAction = action.trim().toLowerCase();
+    final nextStatus = switch (cleanAction) {
+      'verify' || 'verified' || 'approve' || 'escalate' => IncidentStatus.verified,
+      'reject' || 'rejected' => IncidentStatus.rejected,
+      'in_progress' => IncidentStatus.inProgress,
+      'resolve' || 'resolved' => IncidentStatus.resolved,
+      _ => null,
+    };
+    final actorName = _profile.name;
+    final actorRole = _resolvedAuthorityRole;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    _incidents = _incidents.map((t) {
+      if (t.id != incidentId) return t;
+      final effectiveStatus = nextStatus ??
+          (t.status == IncidentStatus.communityReported
+              ? IncidentStatus.communityReported
+              : IncidentStatus.verified);
+      final nextHistory = <Map<String, dynamic>>[
+        {
+          'action': cleanAction,
+          'actor_name': actorName,
+          'actor_role': actorRole,
+          'previous_status': t.status.name,
+          'new_status': effectiveStatus.name,
+          'notes': notes,
+          'created_at': nowIso,
+        },
+        ...t.verificationHistory,
+      ];
+      return t.copyWith(
+        status: effectiveStatus,
+        severity: severity ?? t.severity,
+        isStale: false,
+        staleReason: null,
+        officialWarning: cleanAction == 'escalate' ? true : t.officialWarning,
+        verifiedBy: actorName,
+        authorityNotes: notes.isNotEmpty ? notes : t.authorityNotes,
+        verificationHistory: nextHistory,
+      );
+    }).toList();
     notifyListeners();
+    await _saveDashboardCache();
+
+    await _dispatchOrQueue(
+      type: AuthorityQueuedOpType.incidentVerify,
+      payload: {
+        'incidentId': incidentId,
+        'action': cleanAction,
+        'role': actorRole,
+        'verifiedBy': actorName,
+        if (severity != null) 'severity': severity,
+        'notes': notes,
+      },
+    );
+  }
+
+  Future<void> loadClassificationRules() async {
+    try {
+      final rules = await _apiService.fetchClassificationRules();
+      _classificationRules = rules;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> saveClassificationRule(Map<String, dynamic> rule) async {
+    final payload = {
+      ...rule,
+      'role': _resolvedAuthorityRole,
+      'updated_by': _profile.name,
+    };
+    await _apiService.upsertClassificationRule(payload);
+    await loadClassificationRules();
   }
 
   Future<void> addTemplateAlert(AuthorityAlert alert) async {
@@ -486,6 +624,19 @@ class AuthorityAppProvider extends ChangeNotifier {
           );
           return AuthoritySyncResult.success(
             remoteId: p['shelterId']?.toString(),
+          );
+        case AuthorityQueuedOpType.incidentVerify:
+          await _apiService.verifyIncident(
+            incidentId: (p['incidentId'] ?? '').toString(),
+            action: (p['action'] ?? 'verify').toString(),
+            role: (p['role'] ?? _resolvedAuthorityRole).toString(),
+            verifiedBy: (p['verifiedBy'] ?? _profile.name).toString(),
+            severity: p['severity']?.toString(),
+            notes: (p['notes'] ?? '').toString(),
+            clientRequestId: requestId,
+          );
+          return AuthoritySyncResult.success(
+            remoteId: p['incidentId']?.toString(),
           );
       }
     } catch (err) {

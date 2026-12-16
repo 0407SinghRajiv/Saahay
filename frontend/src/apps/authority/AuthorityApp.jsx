@@ -32,9 +32,11 @@ import {
   fetchSOSAlerts,
   updateSOSStatus,
   fetchLostFound,
-  updateLostFoundStatus
+  updateLostFoundStatus,
+  fetchDamagePhotos
 } from '../../services/api';
 import { subscribeToSafeZones } from '../../services/safeZoneService';
+import { subscribeToPublicIncidents } from '../../services/incidentService';
 import { TALUKAS_CONFIG } from '../../services/mockData';
 
 function AuthorityDashboardInner() {
@@ -49,6 +51,7 @@ function AuthorityDashboardInner() {
   const [teams, setTeams] = useState([]);
   const [sosList, setSOSList] = useState([]);
   const [lostFoundList, setLostFoundList] = useState([]);
+  const [incidentReports, setIncidentReports] = useState([]);
   const [loading, setLoading] = useState(true);
 
   // Date selection state for Authority tactical simulation & scenario modeling
@@ -76,13 +79,14 @@ function AuthorityDashboardInner() {
 
   const loadData = useCallback(async (dateToUse = selectedDate) => {
     try {
-      const [talukaList, alertsList, shelterList, teamList, sosData, lfData] = await Promise.all([
+      const [talukaList, alertsList, shelterList, teamList, sosData, lfData, incData] = await Promise.all([
         fetchTalukas().catch(() => TALUKAS_CONFIG),
         fetchAllAlerts().catch(() => []),
         fetchShelters().catch(() => []),
         fetchResourceTeams().catch(() => []),
         fetchSOSAlerts().catch(() => []),
-        fetchLostFound().catch(() => [])
+        fetchLostFound().catch(() => []),
+        fetchDamagePhotos().catch(() => [])
       ]);
 
       if (talukaList && talukaList.length > 0) setTalukas(talukaList);
@@ -91,6 +95,7 @@ function AuthorityDashboardInner() {
       setTeams(teamList);
       setSOSList(sosData);
       setLostFoundList(lfData);
+      setIncidentReports(incData);
 
       const batchData = await fetchAllTalukaData(talukaList || talukas, dateToUse);
       setAllTalukaData(batchData);
@@ -133,13 +138,17 @@ function AuthorityDashboardInner() {
     return () => window.removeEventListener('storage', handleStorage);
   }, [selectedDate, loadData]);
 
-  useEffect(() => {
+    useEffect(() => {
     loadData();
     const unsubscribe = subscribeToSafeZones(() => {
       loadData();
     });
+    const unsubscribeIncidents = subscribeToPublicIncidents(() => {
+      loadData();
+    });
     return () => {
       if (unsubscribe) unsubscribe();
+      if (unsubscribeIncidents) unsubscribeIncidents();
     };
   }, [loadData]);
 
@@ -172,6 +181,13 @@ function AuthorityDashboardInner() {
   const visibleLostFound = isDistrictAuthority()
     ? lostFoundList
     : lostFoundList.filter(item => canAccessTaluka(item.talukaId || item.taluka));
+
+  const visibleIncidents = isDistrictAuthority()
+    ? incidentReports
+    : incidentReports.filter(item => canAccessTaluka(item.talukaId || item.taluka));
+
+  const criticalUnverifiedCount = visibleIncidents.filter(i => i.status === 'community_reported').length;
+  const staleIncidentsCount = visibleIncidents.filter(i => i.is_stale).length;
 
   const pendingAlertsCount = visibleAlerts.filter(a => a.status === 'pending_review').length;
   const pendingSOSCount = visibleSOS.filter(s => s.status === 'PENDING').length;
@@ -263,6 +279,7 @@ function AuthorityDashboardInner() {
                   onSelectTaluka={setSelectedTaluka}
                   shelters={visibleShelters}
                   resourceTeams={visibleTeams}
+                  incidents={visibleIncidents}
                   simulationPolygon={activeSimulation.polygon}
                   simulationDetails={activeSimulation.details}
                   mode="authority"
@@ -411,6 +428,50 @@ function AuthorityDashboardInner() {
                 </button>
               </div>
             ) : null}
+
+            {/* Live Unverified Critical Community Incidents Notification Banner */}
+            {(criticalUnverifiedCount > 0 || staleIncidentsCount > 0) && (
+              <div
+                style={{
+                  marginTop: '1rem',
+                  background: '#fff7ed',
+                  border: '1.5px solid #fdba74',
+                  borderLeft: '5px solid #ea580c',
+                  padding: '0.9rem 1.25rem',
+                  borderRadius: '8px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.75rem'
+                }}
+              >
+                <div>
+                  <strong style={{ fontSize: '0.92rem', color: '#9a3412' }}>
+                    {criticalUnverifiedCount} Critical Community Incident{criticalUnverifiedCount === 1 ? '' : 's'} Live on Citizen Map
+                    {staleIncidentsCount > 0 ? ` • ${staleIncidentsCount} Flagged Stale` : ''}
+                  </strong>
+                  <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.78rem', color: '#7c2d12' }}>
+                    Shown publicly as Unverified Community Reports. Verify, escalate into official warnings, reject, or revalidate evidence.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setActiveTab('damage')}
+                  style={{
+                    background: '#ea580c',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '0.5rem 1rem',
+                    borderRadius: '6px',
+                    fontWeight: '800',
+                    fontSize: '0.8rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Open Incident Audit & Verification →
+                </button>
+              </div>
+            )}
           </div>
         )}
 

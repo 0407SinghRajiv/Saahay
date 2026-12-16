@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
 import '../models/authority_alert_model.dart';
+import '../models/incident_ticket_model.dart';
 import '../models/monitoring_basin_model.dart';
 import '../models/rescue_team_model.dart';
 import '../models/safe_zone_admin_model.dart';
@@ -33,6 +34,8 @@ class AuthorityDashboardBundle {
     this.sosTickets = const [],
     this.shelters = const [],
     this.rescueTeams = const [],
+    this.incidents = const [],
+    this.authorityNotifications = const [],
     this.serverTime,
   });
 
@@ -41,6 +44,8 @@ class AuthorityDashboardBundle {
   final List<SosTicket> sosTickets;
   final List<SafeZoneAdmin> shelters;
   final List<RescueTeam> rescueTeams;
+  final List<IncidentTicket> incidents;
+  final List<Map<String, dynamic>> authorityNotifications;
   final DateTime? serverTime;
 }
 
@@ -197,6 +202,49 @@ class AuthorityApiService {
     }
   }
 
+  Future<Map<String, dynamic>> _putJson(
+    String path,
+    Map<String, dynamic> body, {
+    Duration? timeout,
+  }) async {
+    try {
+      final response = await _client
+          .put(
+            _uri(path),
+            headers: const {
+              'Accept': 'application/json',
+              'Accept-Encoding': 'gzip',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(timeout ?? AuthorityAppConfig.mutationTimeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw AuthorityApiException(
+          'Authority API returned ${response.statusCode}.',
+          statusCode: response.statusCode,
+        );
+      }
+      final decoded = jsonDecode(response.body);
+      return decoded is Map<String, dynamic> ? decoded : {'success': true};
+    } on TimeoutException {
+      throw const AuthorityApiException(
+        'Command request timed out.',
+        isNetworkError: true,
+      );
+    } on SocketException {
+      throw const AuthorityApiException(
+        'Unable to reach SAHAAY server.',
+        isNetworkError: true,
+      );
+    } on http.ClientException {
+      throw const AuthorityApiException(
+        'Unable to connect to SAHAAY server.',
+        isNetworkError: true,
+      );
+    }
+  }
+
   Future<bool> checkHealth() async {
     try {
       final data = await _getJson(
@@ -271,12 +319,25 @@ class AuthorityApiService {
           .map(RescueTeam.fromJson)
           .toList();
 
+      final incidents = ((data['incidents'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(IncidentTicket.fromJson)
+          .toList();
+
+      final notifications =
+          ((data['authority_notifications'] as List?) ?? const [])
+              .whereType<Map>()
+              .map((n) => Map<String, dynamic>.from(n))
+              .toList();
+
       return AuthorityDashboardBundle(
         basins: basins,
         alerts: [...pendingAlerts, ...activeAlerts],
         sosTickets: sosTickets,
         shelters: shelters,
         rescueTeams: teams,
+        incidents: incidents,
+        authorityNotifications: notifications,
         serverTime: DateTime.tryParse((data['server_time'] ?? '').toString()),
       );
     } on AuthorityApiException catch (err) {
@@ -350,6 +411,68 @@ class AuthorityApiService {
           ? {'X-Idempotency-Key': clientRequestId}
           : null,
     );
+  }
+
+  /// Fetches risk-triaged incidents and critical notifications (`GET /incidents/authority-queue`).
+  Future<Map<String, dynamic>?> fetchAuthorityIncidentQueue({String? taluka}) async {
+    try {
+      final data = await _getJson(
+        '/incidents/authority-queue',
+        queryParameters: (taluka != null && taluka.trim().isNotEmpty)
+            ? {'taluka': taluka.trim()}
+            : null,
+      );
+      if (data is Map<String, dynamic>) return data;
+    } catch (_) {}
+    return null;
+  }
+
+  /// Authority verifies, rejects, escalates, resolves, or revalidates an incident.
+  Future<Map<String, dynamic>> verifyIncident({
+    required String incidentId,
+    required String action,
+    required String role,
+    required String verifiedBy,
+    String? severity,
+    String notes = '',
+    String? alertTitle,
+    String? alertMessage,
+    String? clientRequestId,
+  }) async {
+    return _postJson(
+      '/incidents/${Uri.encodeComponent(incidentId)}/verify',
+      {
+        'action': action,
+        'role': role,
+        'verified_by': verifiedBy,
+        if (severity != null) 'severity': severity,
+        'notes': notes,
+        if (alertTitle != null) 'alert_title': alertTitle,
+        if (alertMessage != null) 'alert_message': alertMessage,
+      },
+      extraHeaders: clientRequestId != null
+          ? {'X-Idempotency-Key': clientRequestId}
+          : null,
+    );
+  }
+
+  /// Fetches configurable risk classification rules (`GET /incidents/classification-rules`).
+  Future<List<Map<String, dynamic>>> fetchClassificationRules() async {
+    final data = await _getJson('/incidents/classification-rules');
+    if (data is Map<String, dynamic> && data['rules'] is List) {
+      return (data['rules'] as List)
+          .whereType<Map>()
+          .map((r) => Map<String, dynamic>.from(r))
+          .toList();
+    }
+    return const [];
+  }
+
+  /// Updates or adds a classification rule (`PUT /incidents/classification-rules`).
+  Future<Map<String, dynamic>> upsertClassificationRule(
+    Map<String, dynamic> rule,
+  ) async {
+    return _putJson('/incidents/classification-rules', rule);
   }
 
   Future<Map<String, dynamic>> updateShelterOccupancy({

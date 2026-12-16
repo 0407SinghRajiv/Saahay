@@ -756,6 +756,90 @@ class SahaayApiService {
     }).toList();
   }
 
+  /// Evaluates backend-configurable risk classification rules.
+  Future<Map<String, dynamic>?> classifyIncident({
+    required String category,
+    required String severity,
+    String title = '',
+    String description = '',
+    bool threatToSafety = false,
+    bool immediatePublicAwareness = false,
+  }) async {
+    try {
+      final data = await _postJson('/incidents/classify', {
+        'category': category,
+        'severity': severity,
+        'title': title,
+        'description': description,
+        'threat_to_safety': threatToSafety,
+        'immediate_public_awareness': immediatePublicAwareness,
+      });
+      if (data is Map<String, dynamic>) return data;
+    } catch (_) {}
+    return null;
+  }
+
+  /// Checks for recent nearby duplicate reports in the backend store.
+  Future<List<IncidentReport>> checkDuplicateIncidents({
+    required String category,
+    required double lat,
+    required double long,
+  }) async {
+    try {
+      final data = await _postJson('/incidents/check-duplicates', {
+        'category': category,
+        'lat': lat,
+        'long': long,
+      });
+      if (data is Map<String, dynamic> && data['duplicates'] is List) {
+        return (data['duplicates'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map(IncidentReport.fromSupabase)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  /// Fetches public map incidents (`community_reported`, `verified`, `resolved`) from backend.
+  Future<List<IncidentReport>> fetchPublicMapIncidents({String? taluka}) async {
+    final query = <String, String>{};
+    if (taluka != null && taluka.trim().isNotEmpty && taluka.trim().toLowerCase() != 'all') {
+      query['taluka'] = taluka.trim();
+    }
+    final data = await _getJson(
+      '/incidents/map',
+      queryParameters: query.isEmpty ? null : query,
+    );
+    if (data is Map<String, dynamic> && data['incidents'] is List) {
+      return (data['incidents'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(IncidentReport.fromSupabase)
+          .toList();
+    }
+    return const [];
+  }
+
+  /// Submits a citizen confirmation / inaccuracy / worsened vote to backend.
+  Future<IncidentReport?> confirmIncident({
+    required String incidentId,
+    required String userId,
+    required String voteType,
+    String note = '',
+  }) async {
+    final data = await _postJson('/incidents/$incidentId/confirm', {
+      'user_id': userId,
+      'vote_type': voteType,
+      'note': note,
+    });
+    if (data is Map<String, dynamic> && data['incident'] is Map<String, dynamic>) {
+      return IncidentReport.fromSupabase(
+        data['incident'] as Map<String, dynamic>,
+      );
+    }
+    return null;
+  }
+
   /// Submits an emergency SOS distress beacon to `POST /sos` with optional
   /// [clientRequestId] for backend idempotency deduplication.
   Future<Map<String, dynamic>> submitSos({

@@ -5,6 +5,7 @@ enum AuthorityQueuedOpType {
   alertBroadcast,
   shelterOccupancy,
   rescueDispatch,
+  incidentVerify,
 }
 
 extension AuthorityQueuedOpTypeX on AuthorityQueuedOpType {
@@ -13,12 +14,14 @@ extension AuthorityQueuedOpTypeX on AuthorityQueuedOpType {
         AuthorityQueuedOpType.alertBroadcast => 'alert_broadcast',
         AuthorityQueuedOpType.shelterOccupancy => 'shelter_occupancy',
         AuthorityQueuedOpType.rescueDispatch => 'rescue_dispatch',
+        AuthorityQueuedOpType.incidentVerify => 'incident_verify',
       };
 
-  /// Priority 0 = SOS dispatch/triage & urgent alert broadcasts first.
+  /// Priority 0 = SOS dispatch/triage, urgent alert broadcasts, & critical incident verification first.
   int get defaultPriority => switch (this) {
         AuthorityQueuedOpType.sosUpdate => 0,
         AuthorityQueuedOpType.alertBroadcast => 0,
+        AuthorityQueuedOpType.incidentVerify => 0,
         AuthorityQueuedOpType.rescueDispatch => 1,
         AuthorityQueuedOpType.shelterOccupancy => 2,
       };
@@ -28,6 +31,7 @@ extension AuthorityQueuedOpTypeX on AuthorityQueuedOpType {
         AuthorityQueuedOpType.alertBroadcast => 'Alert Broadcast',
         AuthorityQueuedOpType.rescueDispatch => 'Team Dispatch',
         AuthorityQueuedOpType.shelterOccupancy => 'Shelter Update',
+        AuthorityQueuedOpType.incidentVerify => 'Incident Verification',
       };
 
   static AuthorityQueuedOpType fromDb(String raw) {
@@ -35,6 +39,7 @@ extension AuthorityQueuedOpTypeX on AuthorityQueuedOpType {
       'sos_update' => AuthorityQueuedOpType.sosUpdate,
       'alert_broadcast' => AuthorityQueuedOpType.alertBroadcast,
       'rescue_dispatch' => AuthorityQueuedOpType.rescueDispatch,
+      'incident_verify' => AuthorityQueuedOpType.incidentVerify,
       _ => AuthorityQueuedOpType.shelterOccupancy,
     };
   }

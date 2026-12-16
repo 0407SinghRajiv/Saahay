@@ -21,6 +21,21 @@ class IncidentReport {
     this.photoSignedUrl = '',
     this.photoCapturedAt,
     this.submittedBy = '',
+    this.riskClassification = 'general_infrastructure',
+    this.threatToSafety = false,
+    this.immediatePublicAwareness = false,
+    this.classificationRuleKey = '',
+    this.authorityNotified = false,
+    this.officialWarning = false,
+    this.escalatedAlertId,
+    this.confirmCount = 0,
+    this.inaccurateCount = 0,
+    this.worsenedCount = 0,
+    this.duplicateOfId,
+    this.staleFlaggedAt,
+    this.lastRevalidatedAt,
+    this.staleReason,
+    this.verificationHistory = const [],
     this.authorityNotes,
     this.verifiedBy,
     this.verifiedAt,
@@ -48,6 +63,21 @@ class IncidentReport {
   final String submittedBy;
   final String reportedAtLabel;
   final String status;
+  final String riskClassification;
+  final bool threatToSafety;
+  final bool immediatePublicAwareness;
+  final String classificationRuleKey;
+  final bool authorityNotified;
+  final bool officialWarning;
+  final String? escalatedAlertId;
+  final int confirmCount;
+  final int inaccurateCount;
+  final int worsenedCount;
+  final String? duplicateOfId;
+  final DateTime? staleFlaggedAt;
+  final DateTime? lastRevalidatedAt;
+  final String? staleReason;
+  final List<Map<String, dynamic>> verificationHistory;
   final String? authorityNotes;
   final String? verifiedBy;
   final DateTime? verifiedAt;
@@ -57,7 +87,30 @@ class IncidentReport {
   String get displayReference =>
       referenceId.isNotEmpty ? referenceId : id.substring(0, id.length.clamp(0, 8)).toUpperCase();
 
+  bool get isCommunityUnverified => status.toLowerCase() == 'community_reported';
+
+  bool get isPublicMapVisible => const {
+        'community_reported',
+        'verified',
+        'in_progress',
+        'resolved',
+      }.contains(status.toLowerCase());
+
+  bool get isStale {
+    final lower = status.toLowerCase();
+    if (lower == 'resolved' || lower == 'rejected') return false;
+    if (staleFlaggedAt != null) return true;
+    final anchor = lastRevalidatedAt ?? verifiedAt ?? createdAt;
+    if (anchor == null) return false;
+    final ageHours = DateTime.now().toUtc().difference(anchor.toUtc()).inMinutes / 60.0;
+    if (lower == 'community_reported') return ageHours >= 12.0;
+    if (lower == 'verified' || lower == 'in_progress') return ageHours >= 24.0;
+    return false;
+  }
+
   String get statusDisplayLabel => switch (status.toLowerCase()) {
+        'community_reported' || 'unverified' => 'Community Report • Unverified',
+        'pending_verification' || 'pending_review' => 'Pending Authority Review',
         'verified' => 'Verified by Authority',
         'in_progress' => 'Response In Progress',
         'resolved' => 'Resolved',
@@ -67,6 +120,58 @@ class IncidentReport {
         'sync_failed' => 'Sync Failed',
         _ => 'Pending Review',
       };
+
+  IncidentReport copyWith({
+    String? status,
+    int? confirmCount,
+    int? inaccurateCount,
+    int? worsenedCount,
+    DateTime? staleFlaggedAt,
+    String? staleReason,
+    bool? officialWarning,
+  }) =>
+      IncidentReport(
+        id: id,
+        referenceId: referenceId,
+        userId: userId,
+        category: category,
+        title: title,
+        severity: severity,
+        taluka: taluka,
+        locationNote: locationNote,
+        description: description,
+        supportingInfo: supportingInfo,
+        latitude: latitude,
+        longitude: longitude,
+        locationAccuracyMeters: locationAccuracyMeters,
+        isGeoVerified: isGeoVerified,
+        photoPath: photoPath,
+        photoSignedUrl: photoSignedUrl,
+        photoCapturedAt: photoCapturedAt,
+        submittedBy: submittedBy,
+        reportedAtLabel: reportedAtLabel,
+        status: status ?? this.status,
+        riskClassification: riskClassification,
+        threatToSafety: threatToSafety,
+        immediatePublicAwareness: immediatePublicAwareness,
+        classificationRuleKey: classificationRuleKey,
+        authorityNotified: authorityNotified,
+        officialWarning: officialWarning ?? this.officialWarning,
+        escalatedAlertId: escalatedAlertId,
+        confirmCount: confirmCount ?? this.confirmCount,
+        inaccurateCount: inaccurateCount ?? this.inaccurateCount,
+        worsenedCount: worsenedCount ?? this.worsenedCount,
+        duplicateOfId: duplicateOfId,
+        staleFlaggedAt: staleFlaggedAt ?? this.staleFlaggedAt,
+        lastRevalidatedAt: lastRevalidatedAt,
+        staleReason: staleReason ?? this.staleReason,
+        verificationHistory: verificationHistory,
+        authorityNotes: authorityNotes,
+        verifiedBy: verifiedBy,
+        verifiedAt: verifiedAt,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -89,6 +194,23 @@ class IncidentReport {
           'photo_captured_at': photoCapturedAt!.toIso8601String(),
         'submitted_by': submittedBy,
         'status': status,
+        'risk_classification': riskClassification,
+        'threat_to_safety': threatToSafety,
+        'immediate_public_awareness': immediatePublicAwareness,
+        'classification_rule_key': classificationRuleKey,
+        'authority_notified': authorityNotified,
+        'official_warning': officialWarning,
+        'escalated_alert_id': escalatedAlertId,
+        'confirm_count': confirmCount,
+        'inaccurate_count': inaccurateCount,
+        'worsened_count': worsenedCount,
+        'duplicate_of_id': duplicateOfId,
+        if (staleFlaggedAt != null)
+          'stale_flagged_at': staleFlaggedAt!.toIso8601String(),
+        if (lastRevalidatedAt != null)
+          'last_revalidated_at': lastRevalidatedAt!.toIso8601String(),
+        'stale_reason': staleReason,
+        'verification_history': verificationHistory,
         'authority_notes': authorityNotes,
         'verified_by': verifiedBy,
         if (verifiedAt != null) 'verified_at': verifiedAt!.toIso8601String(),
@@ -104,6 +226,12 @@ class IncidentReport {
     final updatedAt = _parseDateTime(raw['updated_at']);
     final verifiedAt = _parseDateTime(raw['verified_at']);
     final photoCapturedAt = _parseDateTime(raw['photo_captured_at']);
+    final staleFlaggedAt = _parseDateTime(raw['stale_flagged_at']);
+    final lastRevalidatedAt = _parseDateTime(raw['last_revalidated_at']);
+    final historyRaw = raw['verification_history'];
+    final historyList = historyRaw is List
+        ? historyRaw.whereType<Map<String, dynamic>>().toList()
+        : const <Map<String, dynamic>>[];
 
     return IncidentReport(
       id: (raw['id'] ?? '').toString(),
@@ -116,18 +244,34 @@ class IncidentReport {
       locationNote: (raw['location'] ?? raw['location_note'] ?? '').toString(),
       description: (raw['description'] ?? '').toString(),
       supportingInfo: (raw['supporting_info'] ?? '').toString(),
-      latitude: _toDoubleOrNull(raw['latitude']),
-      longitude: _toDoubleOrNull(raw['longitude']),
+      latitude: _toDoubleOrNull(raw['latitude'] ?? raw['lat']),
+      longitude: _toDoubleOrNull(raw['longitude'] ?? raw['long']),
       locationAccuracyMeters: _toDoubleOrNull(raw['location_accuracy_meters']),
       isGeoVerified: raw['is_geo_verified'] == true,
       photoPath: (raw['photo_path'] ?? '').toString(),
       photoSignedUrl: photoSignedUrl.isNotEmpty
           ? photoSignedUrl
-          : (raw['photo_signed_url'] ?? '').toString(),
+          : (raw['photo_signed_url'] ?? raw['photo_url'] ?? '').toString(),
       photoCapturedAt: photoCapturedAt,
       submittedBy: (raw['submitted_by'] ?? '').toString(),
       reportedAtLabel: _formatTimestamp(createdAt),
-      status: (raw['status'] ?? 'pending_review').toString(),
+      status: (raw['status'] ?? 'pending_verification').toString(),
+      riskClassification:
+          (raw['risk_classification'] ?? 'general_infrastructure').toString(),
+      threatToSafety: raw['threat_to_safety'] == true,
+      immediatePublicAwareness: raw['immediate_public_awareness'] == true,
+      classificationRuleKey: (raw['classification_rule_key'] ?? '').toString(),
+      authorityNotified: raw['authority_notified'] == true,
+      officialWarning: raw['official_warning'] == true,
+      escalatedAlertId: raw['escalated_alert_id']?.toString(),
+      confirmCount: _toIntOrZero(raw['confirm_count']),
+      inaccurateCount: _toIntOrZero(raw['inaccurate_count']),
+      worsenedCount: _toIntOrZero(raw['worsened_count']),
+      duplicateOfId: raw['duplicate_of_id']?.toString(),
+      staleFlaggedAt: staleFlaggedAt,
+      lastRevalidatedAt: lastRevalidatedAt,
+      staleReason: raw['stale_reason']?.toString(),
+      verificationHistory: historyList,
       authorityNotes: raw['authority_notes']?.toString(),
       verifiedBy: raw['verified_by']?.toString(),
       verifiedAt: verifiedAt,
@@ -148,6 +292,12 @@ double? _toDoubleOrNull(dynamic raw) {
   if (raw is double) return raw;
   if (raw is num) return raw.toDouble();
   return double.tryParse(raw.toString());
+}
+
+int _toIntOrZero(dynamic raw) {
+  if (raw is int) return raw;
+  if (raw is num) return raw.toInt();
+  return int.tryParse(raw?.toString() ?? '') ?? 0;
 }
 
 String _formatTimestamp(DateTime? dt) {

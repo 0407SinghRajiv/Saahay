@@ -30,6 +30,22 @@ from sms_service import (
     format_disaster_alert_sms,
     TWILIO_PHONE_NUMBER
 )
+from incident_workflow import (
+    AUTHORITY_NOTIFICATIONS_STORE,
+    INCIDENTS_WORKFLOW_STORE,
+    INCIDENT_CONFIRMATIONS_STORE,
+    PUBLIC_MAP_STATUSES,
+    apply_authority_action,
+    apply_community_confirmation,
+    classify_incident,
+    create_incident_record,
+    evaluate_staleness,
+    find_duplicate_incidents,
+    get_classification_rules,
+    is_authority_role,
+    sweep_stale_incidents,
+    upsert_classification_rule,
+)
 
 _SERVER_STARTED_AT = time.time()
 _CACHE_WARMUP_DONE = False
@@ -878,6 +894,13 @@ async def get_citizen_dashboard_bundle(
         a for a in all_active
         if a not in matching_alerts
     ]
+    sweep_stale_incidents()
+    public_incidents = [
+        evaluate_staleness(dict(i))
+        for i in INCIDENTS_WORKFLOW_STORE
+        if i.get("status") in PUBLIC_MAP_STATUSES
+        and (matches_taluka(i, taluka_name) or str(i.get("taluka", "")).strip().lower() == "all")
+    ]
 
     bundle: Dict[str, Any] = {
         "taluka": taluka_name,
@@ -889,6 +912,7 @@ async def get_citizen_dashboard_bundle(
         "alerts": matching_alerts[:alerts_limit],
         "district_alerts": district_alerts[:alerts_limit],
         "district_alerts_count": len(district_alerts),
+        "public_map_incidents": public_incidents[:alerts_limit],
         "cached": weather_cached,
         "errors": errors,
         "response_time_ms": round((time.perf_counter() - start_time) * 1000, 1),
@@ -918,11 +942,21 @@ async def get_authority_dashboard_bundle(
     start_time = time.perf_counter()
     filter_taluka = None if (not taluka or taluka.strip().lower() in ["all", "all district (ratnagiri)", "district"]) else taluka
 
+    sweep_stale_incidents()
     sos_list = [s for s in SOS_STORE if matches_taluka(s, filter_taluka)]
     alerts_list = [a for a in ALERTS_STORE if matches_taluka(a, filter_taluka)]
     shelters_list = [s for s in SHELTERS_STORE if matches_taluka(s, filter_taluka)]
     teams_list = [t for t in RESOURCE_TEAMS_STORE if matches_taluka(t, filter_taluka)]
     damage_list = [d for d in DAMAGE_PHOTOS_STORE if matches_taluka(d, filter_taluka)]
+    workflow_incidents = [
+        evaluate_staleness(dict(i))
+        for i in INCIDENTS_WORKFLOW_STORE
+        if matches_taluka(i, filter_taluka)
+    ]
+    workflow_notifs = [
+        n for n in AUTHORITY_NOTIFICATIONS_STORE
+        if matches_taluka(n, filter_taluka)
+    ]
 
     telemetry_data: Optional[Dict[str, Any]] = None
     if include_telemetry:
@@ -947,12 +981,18 @@ async def get_authority_dashboard_bundle(
             "rescue_units": len(teams_list),
             "pending_alerts": sum(1 for a in alerts_list if a.get("status") == "pending_review"),
             "active_alerts": sum(1 for a in alerts_list if a.get("status") == "broadcasted"),
+            "critical_unverified_count": sum(1 for i in workflow_incidents if i.get("status") == "community_reported"),
+            "pending_verification_count": sum(1 for i in workflow_incidents if i.get("status") in {"pending_verification", "pending_review"}),
+            "stale_incident_count": sum(1 for i in workflow_incidents if i.get("is_stale")),
+            "public_map_incidents": sum(1 for i in workflow_incidents if i.get("status") in PUBLIC_MAP_STATUSES),
         },
         "sos": sos_list[:sos_limit],
         "alerts": alerts_list[:alerts_limit],
         "shelters": shelters_list,
         "resource_teams": teams_list,
         "damage_photos": damage_list[:incidents_limit],
+        "incidents": workflow_incidents[:incidents_limit],
+        "authority_notifications": workflow_notifs[:30],
         "river_telemetry": telemetry_data,
         "response_time_ms": round((time.perf_counter() - start_time) * 1000, 1),
     }
@@ -1099,6 +1139,7 @@ class LostFoundUpdateRequest(BaseModel):
 
 class DamagePhotoCreateRequest(BaseModel):
     title: str
+    category: Optional[str] = "Waterlogging"
     talukaId: Optional[str] = None
     taluka: str = "Chiplun"
     description: str
@@ -1107,6 +1148,8 @@ class DamagePhotoCreateRequest(BaseModel):
     photo_url: Optional[str] = None
     lat: Optional[float] = None
     long: Optional[float] = None
+    threat_to_safety: bool = False
+    immediate_public_awareness: bool = False
     client_request_id: Optional[str] = None
 
 class DamagePhotoVerifyRequest(BaseModel):
@@ -1114,6 +1157,77 @@ class DamagePhotoVerifyRequest(BaseModel):
     severity: Optional[str] = "Severe"
     notes: Optional[str] = None
     verified_by: Optional[str] = "District Disaster Management Authority"
+    role: Optional[str] = "DISTRICT_AUTHORITY"
+
+class IncidentClassifyRequest(BaseModel):
+    category: str
+    severity: str = "Moderate"
+    title: str = ""
+    description: str = ""
+    threat_to_safety: bool = False
+    immediate_public_awareness: bool = False
+
+class IncidentRuleUpsertRequest(BaseModel):
+    rule_key: Optional[str] = None
+    category_pattern: str = "*"
+    min_severity: str = "Low"
+    requires_safety_threat: bool = False
+    requires_public_awareness: bool = False
+    risk_classification: str = "general_infrastructure"
+    initial_status: str = "pending_verification"
+    public_map_visible: bool = False
+    notify_authority_immediately: bool = False
+    priority_rank: int = 50
+    is_active: bool = True
+    description: str = ""
+    role: Optional[str] = None
+    updated_by: Optional[str] = "District Administrator"
+
+class IncidentDuplicateCheckRequest(BaseModel):
+    category: str
+    lat: Optional[float] = None
+    long: Optional[float] = None
+    radius_meters: float = 250.0
+    window_minutes: int = 120
+
+class IncidentReportRequest(BaseModel):
+    id: Optional[str] = None
+    reference_id: Optional[str] = None
+    user_id: Optional[str] = "citizen-anon"
+    category: str = "Waterlogging"
+    title: Optional[str] = None
+    description: str = ""
+    severity: str = "Moderate"
+    talukaId: Optional[str] = None
+    taluka: str = "Chiplun"
+    location: Optional[str] = ""
+    supporting_info: Optional[str] = ""
+    lat: Optional[float] = None
+    long: Optional[float] = None
+    location_accuracy_meters: Optional[float] = None
+    is_geo_verified: Optional[bool] = None
+    photo_path: Optional[str] = ""
+    photo_url: Optional[str] = ""
+    photo_captured_at: Optional[str] = None
+    submitted_by: Optional[str] = "Citizen"
+    threat_to_safety: bool = False
+    immediate_public_awareness: bool = False
+    client_request_id: Optional[str] = None
+    created_at: Optional[str] = None
+
+class IncidentConfirmRequest(BaseModel):
+    user_id: str
+    vote_type: str = Field(..., description="'confirm', 'inaccurate', or 'worsened'")
+    note: str = ""
+
+class IncidentVerifyActionRequest(BaseModel):
+    action: str = Field(..., description="'verify', 'reject', 'escalate', 'resolve', 'in_progress', or 'revalidate'")
+    role: Optional[str] = None
+    verified_by: Optional[str] = "Authority Incident Commander"
+    severity: Optional[str] = None
+    notes: str = ""
+    alert_title: Optional[str] = None
+    alert_message: Optional[str] = None
 
 class RiverEmergencyDispatchPayload(BaseModel):
     taluka: str
@@ -2171,6 +2285,17 @@ def create_damage_photo(
     t_info = find_taluka(req.talukaId or req.taluka)
     taluka_name = t_info["name"] if t_info else req.taluka
     taluka_id = t_info.get("id", taluka_name.lower()) if t_info else "chiplun"
+    resolved_lat = req.lat or (t_info["lat"] if t_info else 17.53)
+    resolved_lng = req.long or (t_info["long"] if t_info else 73.52)
+
+    classification = classify_incident(
+        category=req.category or req.title,
+        severity=req.severity,
+        title=req.title,
+        description=req.description,
+        threat_to_safety=req.threat_to_safety,
+        immediate_public_awareness=req.immediate_public_awareness,
+    )
 
     new_id = f"DMG-{len(DAMAGE_PHOTOS_STORE) + 1:03d}"
     new_report = {
@@ -2178,26 +2303,42 @@ def create_damage_photo(
         "client_request_id": dedup_key,
         "talukaId": taluka_id,
         "taluka": taluka_name,
+        "category": req.category or "Waterlogging",
         "title": req.title,
         "description": req.description,
         "severity": req.severity,
-        "status": "pending_review",
+        "status": classification["initial_status"],
+        "risk_classification": classification["risk_classification"],
+        "threat_to_safety": classification["threat_to_safety"],
+        "immediate_public_awareness": classification["immediate_public_awareness"],
+        "classification_rule_key": classification["rule_key"],
+        "official_warning": False,
         "submitted_by": req.submitted_by or "Citizen Field Report",
         "photo_url": req.photo_url or "https://images.unsplash.com/photo-1547683905-f686c993aae5?w=600&q=80",
-        "lat": req.lat or (t_info["lat"] if t_info else 17.53),
-        "long": req.long or (t_info["long"] if t_info else 73.52),
+        "lat": resolved_lat,
+        "long": resolved_lng,
         "timestamp": datetime.now().isoformat(),
         "verified_by": None,
         "auditRemarks": None
     }
     DAMAGE_PHOTOS_STORE.insert(0, new_report)
-    payload = {"success": True, "photo": new_report, "deduplicated": False}
+    payload = {
+        "success": True,
+        "photo": new_report,
+        "classification": classification,
+        "deduplicated": False,
+    }
     _store_idempotency("damage_photo", dedup_key, payload)
     return payload
 
 @app.put("/damage-photos/{photo_id}/verify")
 def verify_damage_photo(photo_id: str, req: DamagePhotoVerifyRequest):
     """Authority verifies, approves, or rejects a damage report."""
+    if not is_authority_role(req.role):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only authorized authority officers can verify or reject incident reports.",
+        )
     for p in DAMAGE_PHOTOS_STORE:
         if p["id"].upper() == photo_id.upper():
             p["status"] = req.status
@@ -2208,6 +2349,228 @@ def verify_damage_photo(photo_id: str, req: DamagePhotoVerifyRequest):
                 p["auditRemarks"] = req.notes
             return {"success": True, "photo": p}
     raise HTTPException(status_code=404, detail="Damage photo record not found")
+
+# --- RISK-BASED INCIDENT CLASSIFICATION & VERIFICATION WORKFLOW ---
+
+@app.post("/incidents/classify")
+def classify_incident_endpoint(req: IncidentClassifyRequest):
+    """Server-side risk classification evaluating category, severity, safety threat, and public awareness."""
+    return classify_incident(
+        category=req.category,
+        severity=req.severity,
+        title=req.title,
+        description=req.description,
+        threat_to_safety=req.threat_to_safety,
+        immediate_public_awareness=req.immediate_public_awareness,
+    )
+
+@app.get("/incidents/classification-rules")
+def list_classification_rules(active_only: bool = False):
+    """Returns backend-configurable incident classification rules."""
+    return {"rules": get_classification_rules(active_only=active_only)}
+
+@app.put("/incidents/classification-rules")
+def update_classification_rule_endpoint(req: IncidentRuleUpsertRequest):
+    """Authorized admins/authorities update or add risk classification rules."""
+    if not is_authority_role(req.role):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only authorized administrators/authorities can modify classification rules.",
+        )
+    updated = upsert_classification_rule(
+        req.model_dump(),
+        updated_by=req.updated_by or "District Administrator",
+    )
+    return {"success": True, "rule": updated}
+
+@app.post("/incidents/check-duplicates")
+def check_duplicate_incidents_endpoint(req: IncidentDuplicateCheckRequest):
+    """Checks for recent nearby open reports matching category & coordinates."""
+    matches = find_duplicate_incidents(
+        category=req.category,
+        lat=req.lat,
+        long=req.long,
+        radius_m=req.radius_meters,
+        window_minutes=req.window_minutes,
+    )
+    return {"duplicates": matches, "count": len(matches)}
+
+@app.post("/incidents/report")
+def report_incident_workflow(
+    req: IncidentReportRequest,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Submits a citizen incident with server-side classification, duplicate linking, and instant critical map visibility."""
+    dedup_key = req.client_request_id or x_idempotency_key
+    existing = _check_idempotency("incident_report", dedup_key)
+    if existing is not None:
+        return {**existing, "deduplicated": True}
+
+    t_info = find_taluka(req.talukaId or req.taluka)
+    taluka_name = t_info["name"] if t_info else req.taluka
+    resolved_lat = req.lat if req.lat is not None else (t_info["lat"] if t_info else None)
+    resolved_lng = req.long if req.long is not None else (t_info["long"] if t_info else None)
+
+    result = create_incident_record(
+        {
+            "id": req.id,
+            "reference_id": req.reference_id,
+            "user_id": req.user_id,
+            "client_request_id": dedup_key,
+            "category": req.category,
+            "title": req.title or req.category,
+            "description": req.description,
+            "severity": req.severity,
+            "taluka": taluka_name,
+            "talukaId": t_info.get("id", taluka_name.lower()) if t_info else (req.talukaId or "chiplun"),
+            "location": req.location or f"{taluka_name} Sector",
+            "supporting_info": req.supporting_info or "",
+            "latitude": resolved_lat,
+            "longitude": resolved_lng,
+            "location_accuracy_meters": req.location_accuracy_meters,
+            "is_geo_verified": req.is_geo_verified,
+            "photo_path": req.photo_path or "",
+            "photo_url": req.photo_url or "",
+            "photo_captured_at": req.photo_captured_at,
+            "submitted_by": req.submitted_by or "Citizen",
+            "threat_to_safety": req.threat_to_safety,
+            "immediate_public_awareness": req.immediate_public_awareness,
+            "created_at": req.created_at,
+        }
+    )
+    payload = {"success": True, "deduplicated": False, **result}
+    _store_idempotency("incident_report", dedup_key, payload)
+    return payload
+
+@app.get("/incidents/map")
+def get_public_map_incidents(
+    taluka: Optional[str] = None,
+    include_resolved: bool = True,
+):
+    """Returns ONLY map-eligible incidents (`community_reported`, `verified`, `in_progress`, optionally `resolved`)."""
+    sweep_stale_incidents()
+    allowed = set(PUBLIC_MAP_STATUSES)
+    if not include_resolved:
+        allowed.discard("resolved")
+    items = [
+        evaluate_staleness(dict(inc))
+        for inc in INCIDENTS_WORKFLOW_STORE
+        if inc.get("status") in allowed and (not taluka or matches_taluka(inc, taluka))
+    ]
+    return {"incidents": items, "count": len(items)}
+
+@app.get("/incidents/authority-queue")
+def get_authority_incident_queue(
+    taluka: Optional[str] = None,
+    status: Optional[str] = None,
+):
+    """Returns full incident triage queue plus immediate critical-report & worsened notifications for Authority Apps."""
+    sweep_stale_incidents()
+    items = [
+        evaluate_staleness(dict(inc))
+        for inc in INCIDENTS_WORKFLOW_STORE
+        if (not taluka or matches_taluka(inc, taluka))
+        and (not status or inc.get("status") == status)
+    ]
+    notifs = [
+        n for n in AUTHORITY_NOTIFICATIONS_STORE
+        if not taluka or matches_taluka(n, taluka)
+    ]
+    return {
+        "incidents": items,
+        "notifications": notifs,
+        "critical_unverified_count": sum(1 for i in items if i.get("status") == "community_reported"),
+        "pending_verification_count": sum(1 for i in items if i.get("status") in {"pending_verification", "pending_review"}),
+        "stale_count": sum(1 for i in items if i.get("is_stale")),
+    }
+
+@app.post("/incidents/{incident_id}/verify")
+def verify_incident_workflow_endpoint(incident_id: str, req: IncidentVerifyActionRequest):
+    """Authority verifies, rejects, escalates to official warning, resolves, or revalidates an incident."""
+    if not is_authority_role(req.role):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only authorized authority officers can modify incident status or issue warnings.",
+        )
+
+    escalated_alert_id = None
+    act = req.action.strip().lower()
+    if act == "escalate":
+        target = next((i for i in INCIDENTS_WORKFLOW_STORE if i["id"] == incident_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Incident record not found")
+        t_info = find_taluka(target.get("taluka", "Chiplun"))
+        taluka_name = t_info["name"] if t_info else target.get("taluka", "Chiplun")
+        taluka_id = t_info.get("id", taluka_name.lower()) if t_info else "chiplun"
+        now_iso = datetime.now().isoformat()
+        escalated_alert_id = f"ALT-INC-{len(ALERTS_STORE) + 101}"
+        ALERTS_STORE.insert(
+            0,
+            {
+                "id": escalated_alert_id,
+                "talukaId": taluka_id,
+                "taluka": taluka_name,
+                "title": req.alert_title or f"Official Warning: {target.get('title')}",
+                "risk_level": "High",
+                "severity": (req.severity or target.get("severity") or "CRITICAL").upper(),
+                "status": "broadcasted",
+                "message": req.alert_message or target.get("description") or "Official hazard warning issued by Authority.",
+                "ai_confidence": 1.0,
+                "trigger_source": f"Verified Incident Escalation ({incident_id})",
+                "created_at": now_iso,
+                "broadcast_at": now_iso,
+                "shelter_destination": f"{taluka_name} Emergency Relief Camp",
+                "helpline": "02352-222233",
+                "broadcasted_by": req.verified_by or "Authority Incident Commander",
+            },
+        )
+
+    try:
+        updated = apply_authority_action(
+            incident_id=incident_id,
+            action=req.action,
+            actor_name=req.verified_by or "Authority Incident Commander",
+            actor_role=req.role or "",
+            severity=req.severity,
+            notes=req.notes,
+            escalated_alert_id=escalated_alert_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Incident record not found")
+
+    return {"success": True, "incident": updated, "escalated_alert_id": escalated_alert_id}
+
+@app.post("/incidents/{incident_id}/confirm")
+def confirm_incident_endpoint(incident_id: str, req: IncidentConfirmRequest):
+    """Nearby citizen confirms, marks inaccurate, or marks worsened (1 vote per user)."""
+    try:
+        updated = apply_community_confirmation(
+            incident_id=incident_id,
+            user_id=req.user_id,
+            vote_type=req.vote_type,
+            note=req.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Incident record not found")
+    return {"success": True, "incident": updated}
+
+@app.post("/incidents/stale-sweep")
+def trigger_stale_sweep():
+    """Flags un-revalidated stale community/verified reports for authority revalidation."""
+    newly_flagged = sweep_stale_incidents()
+    return {"success": True, "newly_flagged": newly_flagged}
 
 # --- RIVER TELEMETRY & FLOOD EARLY WARNING (ECMWF GloFAS) ---
 @app.get("/river-telemetry/{taluka}")

@@ -98,6 +98,7 @@ class CitizenAppProvider extends ChangeNotifier {
     _districtAlerts = const [];
     _safeZones = const [];
     _incidents = const [];
+    _publicMapIncidents = const [];
     _lostFoundEntries = const [];
     _selectedTaluka = _profile.taluka;
   }
@@ -160,6 +161,8 @@ class CitizenAppProvider extends ChangeNotifier {
   late List<DisasterAlert> _districtAlerts;
   late List<SafeZone> _safeZones;
   late List<IncidentReport> _incidents;
+  late List<IncidentReport> _publicMapIncidents;
+  final Map<String, String> _myVotedIncidentActions = {};
   late List<LostFoundEntry> _lostFoundEntries;
 
   bool _smsAlertsEnabled = true;
@@ -170,6 +173,7 @@ class CitizenAppProvider extends ChangeNotifier {
   // Realtime cleanup callbacks
   void Function()? _safeZoneUnsub;
   void Function()? _incidentsUnsub;
+  void Function()? _publicIncidentsUnsub;
   void Function()? _lostFoundUnsub;
 
   // Dashboard initialization, single-flight & cooldown guards
@@ -183,6 +187,7 @@ class CitizenAppProvider extends ChangeNotifier {
   Future<void>? _inFlightMapOverview;
   Future<void>? _inFlightShelters;
   Future<void>? _inFlightIncidents;
+  Future<void>? _inFlightPublicMapIncidents;
   Future<void>? _inFlightLostFound;
   Future<void>? _inFlightDashboardBundle;
 
@@ -191,6 +196,7 @@ class CitizenAppProvider extends ChangeNotifier {
   DateTime? _alertsSyncedAt;
   DateTime? _sheltersSyncedAt;
   DateTime? _incidentsSyncedAt;
+  DateTime? _publicMapIncidentsSyncedAt;
   DateTime? _lostFoundSyncedAt;
   DateTime? _mapOverviewSyncedAt;
 
@@ -288,6 +294,11 @@ class CitizenAppProvider extends ChangeNotifier {
   List<DisasterAlert> get districtAlerts => List.unmodifiable(_districtAlerts);
   List<SafeZone> get safeZones => List.unmodifiable(_safeZones);
   List<IncidentReport> get incidents => List.unmodifiable(_incidents);
+  List<IncidentReport> get publicMapIncidents =>
+      List.unmodifiable(_publicMapIncidents);
+  DateTime? get publicMapIncidentsSyncedAt => _publicMapIncidentsSyncedAt;
+  String? myVoteForIncident(String incidentId) =>
+      _myVotedIncidentActions[incidentId];
   List<LostFoundEntry> get lostFoundEntries =>
       List.unmodifiable(_lostFoundEntries);
   bool get smsAlertsEnabled => _smsAlertsEnabled;
@@ -367,6 +378,8 @@ class CitizenAppProvider extends ChangeNotifier {
     _safeZoneUnsub = null;
     _incidentsUnsub?.call();
     _incidentsUnsub = null;
+    _publicIncidentsUnsub?.call();
+    _publicIncidentsUnsub = null;
     _lostFoundUnsub?.call();
     _lostFoundUnsub = null;
   }
@@ -392,6 +405,8 @@ class CitizenAppProvider extends ChangeNotifier {
         _districtAlerts = const [];
         _safeZones = const [];
         _incidents = const [];
+        _publicMapIncidents = const [];
+        _myVotedIncidentActions.clear();
         _lostFoundEntries = const [];
         _sheltersState = DataLoadState.idle;
         _incidentsState = DataLoadState.idle;
@@ -517,6 +532,7 @@ class CitizenAppProvider extends ChangeNotifier {
         loadDashboardFeedsForTaluka(_selectedTaluka),
         loadShelters(),
         loadIncidents(),
+        loadPublicMapIncidents(),
         _syncEngine.syncPendingOperations(),
       ]);
     } finally {
@@ -848,6 +864,7 @@ class CitizenAppProvider extends ChangeNotifier {
         loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
         loadShelters(force: true),
         loadIncidents(force: true),
+        loadPublicMapIncidents(force: true),
         _syncEngine.syncPendingOperations(ignoreBackoff: true),
       ]);
     } finally {
@@ -1222,6 +1239,9 @@ class CitizenAppProvider extends ChangeNotifier {
         _incidentsSyncedAt = DateTime.now();
         _isIncidentsCached = false;
         await _cacheService.saveIncidents(userId, rows);
+        _mergePublicIncidentsFromList(
+          rows.where((r) => r.isPublicMapVisible).toList(),
+        );
         _recordGlobalSync();
         _incidentsUnsub ??= repo.subscribeToMyIncidents(
           userId: userId,
@@ -1248,6 +1268,151 @@ class CitizenAppProvider extends ChangeNotifier {
     return future;
   }
 
+  void _mergePublicIncidentsFromList(List<IncidentReport> incoming) {
+    if (incoming.isEmpty) return;
+    final byId = <String, IncidentReport>{
+      for (final item in _publicMapIncidents) item.id: item,
+    };
+    for (final item in incoming) {
+      if (item.isPublicMapVisible) {
+        byId[item.id] = item;
+      } else {
+        byId.remove(item.id);
+      }
+    }
+    final merged = byId.values.toList()
+      ..sort((a, b) => (b.createdAt ?? DateTime(2000))
+          .compareTo(a.createdAt ?? DateTime(2000)));
+    _publicMapIncidents = merged;
+  }
+
+  /// Fetches publicly visible map incidents (`community_reported`, `verified`,
+  /// `in_progress`, `resolved`) from Supabase and FastAPI backend and subscribes to Realtime.
+  Future<void> loadPublicMapIncidents({bool force = false}) async {
+    if (!force && _inFlightPublicMapIncidents != null) {
+      return _inFlightPublicMapIncidents!;
+    }
+    final future = () async {
+      final combined = <String, IncidentReport>{};
+      final repo = _incidentRepo;
+      if (repo is RiskWorkflowIncidentRepository) {
+        final riskRepo = repo as RiskWorkflowIncidentRepository;
+        try {
+          final supabasePublic = await riskRepo.fetchPublicMapIncidents(limit: 60);
+          for (final item in supabasePublic) {
+            if (item.isPublicMapVisible) {
+              combined[item.id] = item;
+            }
+          }
+          _publicIncidentsUnsub ??= riskRepo.subscribeToPublicMapIncidents(
+            onChanged: () => loadPublicMapIncidents(force: true),
+          );
+        } catch (_) {}
+      }
+      if (!_connectivity.isOffline) {
+        try {
+          final backendPublic = await _apiService.fetchPublicMapIncidents();
+          for (final item in backendPublic) {
+            if (item.isPublicMapVisible) {
+              combined.putIfAbsent(item.id, () => item);
+            }
+          }
+        } catch (_) {}
+      }
+      if (combined.isNotEmpty || _publicMapIncidents.isEmpty) {
+        // Keep local user's immediately visible submissions even before server echo.
+        for (final local in _incidents) {
+          if (local.isPublicMapVisible) {
+            combined.putIfAbsent(local.id, () => local);
+          }
+        }
+        final nextList = combined.values.toList()
+          ..sort((a, b) => (b.createdAt ?? DateTime(2000))
+              .compareTo(a.createdAt ?? DateTime(2000)));
+        _publicMapIncidents = nextList;
+        _publicMapIncidentsSyncedAt = DateTime.now();
+        notifyListeners();
+      }
+      _inFlightPublicMapIncidents = null;
+    }();
+    _inFlightPublicMapIncidents = future;
+    return future;
+  }
+
+  /// Checks backend for nearby duplicate open reports before submitting.
+  Future<List<IncidentReport>> checkPotentialDuplicates({
+    required String category,
+    required double lat,
+    required double long,
+  }) async {
+    if (_connectivity.isOffline) return const [];
+    return _apiService.checkDuplicateIncidents(
+      category: category,
+      lat: lat,
+      long: long,
+    );
+  }
+
+  /// Submits a citizen confirmation, inaccuracy flag, or condition-worsened report.
+  Future<void> confirmPublicIncident({
+    required String incidentId,
+    required String voteType,
+    String note = '',
+  }) async {
+    final userId = _syncedUserId;
+    if (userId == null || userId.isEmpty) {
+      throw StateError('Sign in to confirm or update incident reports.');
+    }
+    final cleanVote = voteType.trim().toLowerCase();
+    if (_myVotedIncidentActions[incidentId] == cleanVote) {
+      throw StateError('You already recorded this feedback on this incident.');
+    }
+
+    final repo = _incidentRepo;
+    IncidentReport? backendUpdated;
+    var saved = false;
+    if (repo is RiskWorkflowIncidentRepository) {
+      try {
+        await (repo as RiskWorkflowIncidentRepository).confirmIncident(
+          incidentId: incidentId,
+          userId: userId,
+          voteType: cleanVote,
+          note: note,
+        );
+        saved = true;
+      } catch (err) {
+        if (err.toString().contains('already')) rethrow;
+      }
+    }
+    try {
+      backendUpdated = await _apiService.confirmIncident(
+        incidentId: incidentId,
+        userId: userId,
+        voteType: cleanVote,
+        note: note,
+      );
+      if (backendUpdated != null) saved = true;
+    } catch (_) {
+      if (!saved) {
+        // Optimistic local count increment when running against mock repo in tests.
+      }
+    }
+
+    _myVotedIncidentActions[incidentId] = cleanVote;
+    _publicMapIncidents = _publicMapIncidents.map((inc) {
+      if (inc.id != incidentId) return inc;
+      if (backendUpdated != null) return backendUpdated;
+      return inc.copyWith(
+        confirmCount: cleanVote == 'confirm' ? inc.confirmCount + 1 : inc.confirmCount,
+        inaccurateCount:
+            cleanVote == 'inaccurate' ? inc.inaccurateCount + 1 : inc.inaccurateCount,
+        worsenedCount:
+            cleanVote == 'worsened' ? inc.worsenedCount + 1 : inc.worsenedCount,
+      );
+    }).toList();
+    notifyListeners();
+  }
+
   /// Submits a validated incident report with camera-captured geo-tagged evidence.
   /// When offline or when upload fails due to transient network/timeout errors,
   /// saves photo + GPS + metadata locally in SQLite for priority auto-sync.
@@ -1260,6 +1425,8 @@ class CitizenAppProvider extends ChangeNotifier {
     required String location,
     required CapturedEvidencePhoto evidencePhoto,
     String supportingInfo = '',
+    bool threatToSafety = false,
+    bool immediatePublicAwareness = false,
   }) async {
     final repo = _incidentRepo;
     final userId = _syncedUserId;
@@ -1280,21 +1447,51 @@ class CitizenAppProvider extends ChangeNotifier {
 
     if (!_connectivity.isOffline) {
       try {
-        final created = await repo.submitIncident(
-          userId: userId,
-          submittedBy: submittedBy,
+        // Consult backend rules engine first (non-blocking if offline/cold-starting;
+        // Supabase trigger also evaluates rules on insert).
+        await _apiService.classifyIncident(
           category: category,
+          severity: severity,
           title: title,
           description: description,
-          severity: severity,
-          taluka: taluka,
-          location: location,
-          supportingInfo: supportingInfo,
-          evidencePhoto: evidencePhoto,
-          clientRequestId: requestId,
+          threatToSafety: threatToSafety,
+          immediatePublicAwareness: immediatePublicAwareness,
         );
 
+        final created = repo is RiskWorkflowIncidentRepository
+            ? await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
+                userId: userId,
+                submittedBy: submittedBy,
+                category: category,
+                title: title,
+                description: description,
+                severity: severity,
+                taluka: taluka,
+                location: location,
+                supportingInfo: supportingInfo,
+                evidencePhoto: evidencePhoto,
+                clientRequestId: requestId,
+                threatToSafety: threatToSafety,
+                immediatePublicAwareness: immediatePublicAwareness,
+              )
+            : await repo.submitIncident(
+                userId: userId,
+                submittedBy: submittedBy,
+                category: category,
+                title: title,
+                description: description,
+                severity: severity,
+                taluka: taluka,
+                location: location,
+                supportingInfo: supportingInfo,
+                evidencePhoto: evidencePhoto,
+                clientRequestId: requestId,
+              );
+
         _incidents = [created, ..._incidents];
+        if (created.isPublicMapVisible) {
+          _mergePublicIncidentsFromList([created]);
+        }
         _incidentsState = DataLoadState.loaded;
         _incidentsSyncedAt = DateTime.now();
         _isIncidentsCached = false;
@@ -1333,6 +1530,8 @@ class CitizenAppProvider extends ChangeNotifier {
         'taluka': taluka,
         'location': location.trim(),
         'supportingInfo': supportingInfo.trim(),
+        'threatToSafety': threatToSafety,
+        'immediatePublicAwareness': immediatePublicAwareness,
         'latitude': evidencePhoto.latitude,
         'longitude': evidencePhoto.longitude,
         'accuracyMeters': evidencePhoto.accuracyMeters,
@@ -1364,6 +1563,8 @@ class CitizenAppProvider extends ChangeNotifier {
       submittedBy: submittedBy,
       reportedAtLabel: 'Saved offline • Pending sync',
       status: 'pending_sync',
+      threatToSafety: threatToSafety,
+      immediatePublicAwareness: immediatePublicAwareness,
       createdAt: now,
     );
   }
@@ -1869,22 +2070,41 @@ class CitizenAppProvider extends ChangeNotifier {
         accuracyMeters: (p['accuracyMeters'] as num?)?.toDouble(),
       );
 
-      final created = await repo.submitIncident(
-        userId: op.userId,
-        submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
-        category: (p['category'] ?? 'Waterlogging').toString(),
-        title: (p['title'] ?? '').toString(),
-        description: (p['description'] ?? '').toString(),
-        severity: (p['severity'] ?? 'Moderate').toString(),
-        taluka: (p['taluka'] ?? 'Chiplun').toString(),
-        location: (p['location'] ?? '').toString(),
-        supportingInfo: (p['supportingInfo'] ?? '').toString(),
-        evidencePhoto: evidence,
-        clientRequestId: op.requestId,
-      );
+      final created = repo is RiskWorkflowIncidentRepository
+          ? await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
+              userId: op.userId,
+              submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
+              category: (p['category'] ?? 'Waterlogging').toString(),
+              title: (p['title'] ?? '').toString(),
+              description: (p['description'] ?? '').toString(),
+              severity: (p['severity'] ?? 'Moderate').toString(),
+              taluka: (p['taluka'] ?? 'Chiplun').toString(),
+              location: (p['location'] ?? '').toString(),
+              supportingInfo: (p['supportingInfo'] ?? '').toString(),
+              evidencePhoto: evidence,
+              clientRequestId: op.requestId,
+              threatToSafety: p['threatToSafety'] == true,
+              immediatePublicAwareness: p['immediatePublicAwareness'] == true,
+            )
+          : await repo.submitIncident(
+              userId: op.userId,
+              submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
+              category: (p['category'] ?? 'Waterlogging').toString(),
+              title: (p['title'] ?? '').toString(),
+              description: (p['description'] ?? '').toString(),
+              severity: (p['severity'] ?? 'Moderate').toString(),
+              taluka: (p['taluka'] ?? 'Chiplun').toString(),
+              location: (p['location'] ?? '').toString(),
+              supportingInfo: (p['supportingInfo'] ?? '').toString(),
+              evidencePhoto: evidence,
+              clientRequestId: op.requestId,
+            );
 
       if (!_incidents.any((i) => i.id == created.id)) {
         _incidents = [created, ..._incidents];
+      }
+      if (created.isPublicMapVisible) {
+        _mergePublicIncidentsFromList([created]);
       }
       _incidentsState = DataLoadState.loaded;
       _incidentsSyncedAt = DateTime.now();
@@ -1982,8 +2202,11 @@ class CitizenAppProvider extends ChangeNotifier {
     if (_currentTabIndex == index) return;
     _currentTabIndex = index;
     notifyListeners();
-    if (index == 1 && _mapOverviewState == DataLoadState.idle) {
-      loadMapOverview();
+    if (index == 1) {
+      if (_mapOverviewState == DataLoadState.idle) {
+        loadMapOverview();
+      }
+      loadPublicMapIncidents();
     }
     if (index == 2 && _incidentsState == DataLoadState.idle) {
       loadIncidents();

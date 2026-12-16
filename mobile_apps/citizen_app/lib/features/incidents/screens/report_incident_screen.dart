@@ -35,6 +35,8 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   String _category = SupabaseIncidentRepository.categories.first;
   String _severity = 'High';
   late String _taluka;
+  bool _threatToSafety = false;
+  bool _immediatePublicAwareness = false;
 
   CapturedEvidencePhoto? _capturedPhoto;
   bool _capturingPhoto = false;
@@ -42,6 +44,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   String? _formError;
   String? _lastReferenceId;
   bool _lastQueuedOffline = false;
+  String _lastSubmittedStatus = '';
 
   @override
   void initState() {
@@ -138,6 +141,38 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
 
     try {
       final provider = context.read<CitizenAppProvider>();
+      final duplicates = await provider.checkPotentialDuplicates(
+        category: _category,
+        lat: photo.latitude!,
+        long: photo.longitude!,
+      );
+      if (duplicates.isNotEmpty && mounted) {
+        final proceed = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Similar Nearby Report Found'),
+            content: Text(
+              'A nearby "$_category" report (${duplicates.first.title}) was already filed recently. '
+              'You can confirm/update it on the Disaster Map or continue filing a new report if this is distinct or worsening.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Submit Anyway'),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true) {
+          if (mounted) setState(() => _submitting = false);
+          return;
+        }
+      }
+
       final created = await provider.submitIncident(
         category: _category,
         title: _titleController.text.trim().isEmpty
@@ -149,6 +184,8 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         location: _locationController.text.trim(),
         supportingInfo: _supportingInfoController.text.trim(),
         evidencePhoto: photo,
+        threatToSafety: _threatToSafety,
+        immediatePublicAwareness: _immediatePublicAwareness,
       );
 
       if (!mounted) return;
@@ -160,18 +197,20 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       setState(() {
         _capturedPhoto = null;
         _submitting = false;
+        _threatToSafety = false;
+        _immediatePublicAwareness = false;
         _lastReferenceId = created.displayReference;
         _lastQueuedOffline = queuedOffline;
+        _lastSubmittedStatus = created.status;
       });
 
+      final statusSnack = queuedOffline
+          ? 'Saved offline! Your geo-tagged incident & photo will auto-sync when online.'
+          : (created.status == 'community_reported'
+              ? 'Published to Citizen Map immediately (${created.displayReference}) as Unverified Community Report. Authorities alerted!'
+              : 'Submitted (${created.displayReference}) for Authority review before public map display.');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            queuedOffline
-                ? 'Saved offline! Your geo-tagged incident & photo will auto-sync when online.'
-                : 'Incident submitted! Reference ID: ${created.displayReference}',
-          ),
-        ),
+        SnackBar(content: Text(statusSnack)),
       );
     } catch (err) {
       if (!mounted) return;
@@ -316,7 +355,9 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                                       child: Text(
                                         _lastQueuedOffline
                                             ? 'Saved offline ($_lastReferenceId). Photo & GPS preserved locally and queued for auto-sync.'
-                                            : 'Report submitted! Reference ID: $_lastReferenceId. Status updates will appear below.',
+                                            : (_lastSubmittedStatus == 'community_reported'
+                                                ? 'Live on Citizen Map ($_lastReferenceId) as Community Report (Unverified). Authorities have been alerted.'
+                                                : 'Report submitted ($_lastReferenceId) — awaiting Authority review before public map display.'),
                                         style: Theme.of(context)
                                             .textTheme
                                             .bodySmall
@@ -489,6 +530,30 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                                 labelText: 'Supporting Information (Optional)',
                                 hintText: 'Traffic impact, blocked lanes, or safety notes',
                                 alignLabelWithHint: true,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            SwitchListTile.adaptive(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Immediate threat to human safety'),
+                              subtitle: const Text(
+                                'Enable for live electric hazards, rising floodwater, or trapped people.',
+                              ),
+                              value: _threatToSafety,
+                              onChanged: (v) => setState(() {
+                                _threatToSafety = v;
+                                if (v) _immediatePublicAwareness = true;
+                              }),
+                            ),
+                            SwitchListTile.adaptive(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Urgent public map awareness needed'),
+                              subtitle: const Text(
+                                'Critical disaster & safety hazards become visible immediately as unverified community reports.',
+                              ),
+                              value: _immediatePublicAwareness,
+                              onChanged: (v) => setState(
+                                () => _immediatePublicAwareness = v,
                               ),
                             ),
                             const SizedBox(height: 16),
@@ -800,11 +865,15 @@ class _IncidentHistoryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final statusStyle = switch (item.status.toLowerCase()) {
+      'community_reported' || 'unverified' => (
+        AppColors.warningOrange,
+        AppColors.warningOrangeSoft,
+      ),
       'verified' => (AppColors.safeGreen, AppColors.safeGreenSoft),
       'resolved' => (AppColors.safeGreen, AppColors.safeGreenSoft),
       'in_progress' => (AppColors.primaryBlue, AppColors.primaryBlueSoft),
       'rejected' => (AppColors.emergencyRed, AppColors.emergencyRedSoft),
-      _ => (AppColors.warningOrange, AppColors.warningOrangeSoft),
+      _ => (AppColors.primaryBlue, AppColors.primaryBlueSoft),
     };
 
     return Padding(
@@ -827,6 +896,12 @@ class _IncidentHistoryCard extends StatelessWidget {
                     backgroundColor: statusStyle.$2,
                     showDot: true,
                   ),
+                  if (item.isStale)
+                    const StatusBadge(
+                      label: 'Needs Revalidation',
+                      color: AppColors.warningOrange,
+                      backgroundColor: AppColors.warningOrangeSoft,
+                    ),
                   Text(
                     item.displayReference,
                     style: Theme.of(context).textTheme.labelSmall?.copyWith(
