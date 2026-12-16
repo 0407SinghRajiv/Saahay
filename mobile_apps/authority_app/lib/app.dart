@@ -3,6 +3,8 @@ import 'package:provider/provider.dart';
 
 import 'core/constants/app_constants.dart';
 import 'core/constants/app_routes.dart';
+import 'core/offline/authority_connectivity_service.dart';
+import 'core/offline/authority_offline_database.dart';
 import 'core/theme/app_theme.dart';
 import 'features/alerts_management/screens/publish_alerts_screen.dart';
 import 'features/authentication/screens/authority_login_screen.dart';
@@ -15,6 +17,7 @@ import 'features/rescue_operations/screens/rescue_operations_screen.dart';
 import 'features/safe_zone_management/screens/safe_zone_management_screen.dart';
 import 'features/sos_management/screens/sos_requests_screen.dart';
 import 'providers/authority_app_provider.dart';
+import 'services/authority_api_service.dart';
 
 /// Root MaterialApp configuration for SAHAAY Authority Command App.
 class SahaayAuthorityApp extends StatelessWidget {
@@ -22,15 +25,28 @@ class SahaayAuthorityApp extends StatelessWidget {
     super.key,
     this.initialRoute = AppRoutes.splash,
     this.autoNavigateSplash = true,
+    this.apiService,
+    this.offlineDatabase,
+    this.connectivityService,
+    this.enableAutoSync = true,
   });
 
   final String initialRoute;
   final bool autoNavigateSplash;
+  final AuthorityApiService? apiService;
+  final AuthorityOfflineDatabase? offlineDatabase;
+  final AuthorityConnectivityService? connectivityService;
+  final bool enableAutoSync;
 
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider(
-      create: (_) => AuthorityAppProvider(),
+      create: (_) => AuthorityAppProvider(
+        apiService: apiService,
+        offlineDatabase: offlineDatabase,
+        connectivityService: connectivityService,
+        enableAutoSync: enableAutoSync,
+      ),
       child: MaterialApp(
         title: '${AppConstants.appName} Authority',
         debugShowCheckedModeBanner: false,

@@ -120,6 +120,24 @@ class SafeZone {
       elevationMeters: _asInt(raw['elevation_meters'], 38),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'description': description,
+        'zone_type': zoneType,
+        'address': address,
+        'latitude': latitude,
+        'longitude': longitude,
+        'capacity': totalCapacity,
+        'current_occupancy': occupiedBeds,
+        'priority': priority,
+        'status': status,
+        'facilities': facilities,
+        'contact_number': contactNumber,
+        'taluka': taluka,
+        'elevation_meters': elevationMeters,
+      };
 }
 
 int _asInt(dynamic value, int fallback) {

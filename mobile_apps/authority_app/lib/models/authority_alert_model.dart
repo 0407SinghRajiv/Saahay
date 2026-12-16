@@ -17,6 +17,41 @@ class AuthorityAlert {
   final String severity;
   final String channelSummary;
   final String message;
-  final String status; // Draft, Broadcasted
+  final String status; // Draft, Broadcasted, Pending Sync
   final String timestampLabel;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'taluka': taluka,
+        'severity': severity,
+        'channelSummary': channelSummary,
+        'message': message,
+        'status': status,
+        'timestampLabel': timestampLabel,
+      };
+
+  factory AuthorityAlert.fromJson(Map<String, dynamic> json) {
+    final rawStatus = (json['status'] ?? 'ACTIVE').toString();
+    final uiStatus = switch (rawStatus.toUpperCase()) {
+      'ACTIVE' || 'BROADCASTED' => 'Broadcasted',
+      'PENDING' => 'Pending Approval',
+      'PENDING_SYNC' => 'Pending Sync',
+      _ => rawStatus,
+    };
+    return AuthorityAlert(
+      id: (json['id'] ?? '').toString(),
+      title: (json['title'] ?? 'Disaster Alert').toString(),
+      taluka: (json['taluka'] ?? 'All').toString(),
+      severity: (json['severity'] ?? 'WARNING').toString(),
+      channelSummary:
+          (json['channelSummary'] ?? json['source'] ?? 'Push + SMS Broadcast')
+              .toString(),
+      message: (json['message'] ?? '').toString(),
+      status: uiStatus,
+      timestampLabel:
+          (json['timestampLabel'] ?? json['created_at'] ?? 'Just now')
+              .toString(),
+    );
+  }
 }

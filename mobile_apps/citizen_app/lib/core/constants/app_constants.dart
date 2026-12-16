@@ -7,6 +7,12 @@ abstract final class AppConstants {
   static const String appTagline =
       'Together for Safety. Together for Humanity.';
   static const String logoAssetPath = 'assets/images/sahaay_logo.png';
+  static const String headerLandscapeAssetPath =
+      'assets/images/konkan_header_bg.jpg';
+  static const String emergencyBackdropAssetPath =
+      'assets/images/emergency_navy_bg.jpg';
+  static const String alertFloodThumbAssetPath =
+      'assets/images/alert_flood_river.jpg';
   static const String appVersion = '1.0.0';
 
   /// Placeholder endpoint constants for FastAPI telemetry integration.

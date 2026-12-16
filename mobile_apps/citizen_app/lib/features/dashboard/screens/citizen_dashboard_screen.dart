@@ -13,7 +13,7 @@ import '../../../features/authentication/presentation/providers/auth_provider.da
 import '../../../models/alert_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../services/location_service.dart';
-import '../../../widgets/section_header.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/status_badge.dart';
 import '../../safety_tips/screens/safety_tips_screen.dart';
 import '../widgets/active_alerts_section.dart';
@@ -23,12 +23,15 @@ import '../widgets/weather_flood_section.dart';
 
 /// Main Home Dashboard for the SAHAAY Citizen Mobile App.
 ///
-/// Section order:
-/// 1. Top Header (time-based greeting, user name, notifications badge, profile)
-/// 2. Current location bar + Weather & Flood Risk cohesive dashboard
-/// 3. Active Disaster Alerts
-/// 4. Emergency Quick Actions (SOS + 4 actions)
-/// 5. Safety Tips ("Stay Safe, Stay Prepared" — What to Do / What Not to Do)
+/// Section order matching the reference disaster safety dashboard:
+/// 1. Konkan Landscape Header (greeting, user name, notification bell, profile, location selector)
+/// 2. Blue Weather Hero Card (with River Discharge, Warning & Danger thresholds)
+/// 3. River Monitoring & Flood Risk Card
+/// 4. River Level Trend Chart
+/// 5. Active Disaster Alerts
+/// 6. Emergency Quick Actions (SOS + Safe Zones + Contacts + Disaster Map)
+/// 7. Stay Safe, Stay Prepared (Flood, Landslide, Cyclone, Heavy Rain, Heatwave)
+/// 8. Community Lost & Found
 class CitizenDashboardScreen extends StatefulWidget {
   const CitizenDashboardScreen({super.key, this.clock});
 
@@ -215,177 +218,138 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
     final now = (widget.clock ?? DateTime.now)();
     final greeting = greetingForTime(now);
     final userName = _resolveUserName(auth, provider);
+    final hPad = ResponsiveUtils.isCompact(context) ? 14.0 : 20.0;
 
     return Scaffold(
       backgroundColor: AppColors.background,
-      body: SafeArea(
-        child: RefreshIndicator(
-          color: AppColors.primaryBlue,
-          onRefresh: provider.refreshAllDashboardData,
-          child: SingleChildScrollView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: ResponsiveUtils.pagePadding(context),
-            child: ResponsiveContentContainer(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _DashboardTopHeader(
-                    greeting: greeting,
-                    userName: userName,
-                    unreadAlertCount: provider.unreadAlertCount,
-                    isOfflineSession: auth.isOfflineSession,
-                    onOpenNotifications: () =>
-                        _openNotifications(context, provider),
-                    onOpenProfile: () => _openProfile(provider),
-                  ),
-                  const SizedBox(height: 12),
-                  _LocationBanner(
-                    selectedTaluka: provider.selectedTaluka,
-                    locationLabel: provider.locationLabel,
-                    locationStatus: provider.locationStatus,
-                    isRefreshingLocation: provider.isRefreshingLocation,
-                    errorMessage: provider.locationErrorMessage,
-                    onRefreshLocation: () => provider.refreshLocation(
-                      requestPermissionIfNeeded: true,
-                    ),
-                    onOpenAppSettings: provider.openLocationAppSettings,
-                    onOpenLocationSettings: provider.openDeviceLocationSettings,
-                    onSelectTaluka: () => _showTalukaPicker(context, provider),
-                  ),
-                  const SizedBox(height: 16),
-                  SectionHeader(
-                    title: 'Weather & Flood Watch',
-                    actionLabel: provider.selectedTaluka,
-                    onActionTap: () => _showTalukaPicker(context, provider),
-                  ),
-                  const SizedBox(height: 8),
-                  WeatherAndFloodSection(
-                    taluka: provider.selectedTaluka,
-                    weatherState: provider.weatherState,
-                    weather: provider.weather,
-                    weatherError: provider.weatherError,
-                    floodRiskState: provider.floodRiskState,
-                    floodRisk: provider.floodRisk,
-                    floodRiskError: provider.floodRiskError,
-                    clock: widget.clock,
-                    onRetryWeather: () => provider.loadWeather(
-                      provider.selectedTaluka,
-                      force: true,
-                    ),
-                    onRetryFlood: () => provider.loadFloodRisk(
-                      provider.selectedTaluka,
-                      force: true,
-                    ),
-                    onConfigureServer: () =>
-                        _showServerConfigDialog(context, provider),
-                  ),
-                  const SizedBox(height: 20),
-                  ActiveAlertsSection(
-                    taluka: provider.selectedTaluka,
-                    alertsState: provider.alertsState,
-                    alerts: provider.alerts,
-                    districtAlerts: provider.districtAlerts,
-                    error: provider.alertsError,
-                    onRetry: () => provider.loadAlerts(
-                      provider.selectedTaluka,
-                      force: true,
-                    ),
-                    onViewAll: () => _openNotifications(context, provider),
-                    onViewAlertDetails: (alert) =>
-                        _showAlertDetails(context, alert),
-                  ),
-                  const SizedBox(height: 20),
-                  QuickActionsSection(
-                    sosDescription: provider.sosDescription,
-                    emergencyHelplines: provider.jurisdictionHelplines,
-                    helplineSubtitle: provider.isRatnagiriDistrict
-                        ? '24x7 ${provider.selectedTaluka}, District EOC & National Helplines'
-                        : '24x7 National & State Emergency Helplines',
-                    onOpenSos: () =>
-                        Navigator.of(context).pushNamed(AppRoutes.sos),
-                    onOpenReportIncident: () => provider.setTabIndex(2),
-                    onOpenSafeZones: () => provider.setTabIndex(3),
-                    onOpenDisasterMap: () => provider.setTabIndex(1),
-                  ),
-                  const SizedBox(height: 12),
-                  _LostFoundShortcutCard(
-                    taluka: provider.selectedTaluka,
-                    onTap: () =>
-                        Navigator.of(context).pushNamed(AppRoutes.lostFound),
-                  ),
-                  const SizedBox(height: 20),
-                  SafetyTipsSection(
-                    selectedCategory: provider.selectedSafetyCategory,
-                    doTips: provider.safetyDoTips,
-                    dontTips: provider.safetyDontTips,
-                    onSelectCategory: provider.setSafetyCategory,
-                    onViewAll: () => _openAllSafetyTips(context, provider),
-                  ),
-                  const SizedBox(height: 16),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LostFoundShortcutCard extends StatelessWidget {
-  const _LostFoundShortcutCard({
-    required this.taluka,
-    required this.onTap,
-  });
-
-  final String taluka;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(AppTheme.radiusCard),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
+      body: RefreshIndicator(
+        color: AppColors.primaryBlue,
+        onRefresh: provider.refreshAllDashboardData,
+        child: SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: AppColors.primaryBlueSoft,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+              _DashboardLandscapeHeader(
+                greeting: greeting,
+                userName: userName,
+                unreadAlertCount: provider.unreadAlertCount,
+                isOfflineSession: auth.isOfflineSession || provider.isOffline,
+                selectedTaluka: provider.selectedTaluka,
+                locationLabel: provider.locationLabel,
+                locationStatus: provider.locationStatus,
+                isRefreshingLocation: provider.isRefreshingLocation,
+                onOpenNotifications: () =>
+                    _openNotifications(context, provider),
+                onOpenProfile: () => _openProfile(provider),
+                onRefreshLocation: () => provider.refreshLocation(
+                  requestPermissionIfNeeded: true,
                 ),
-                child: const Icon(
-                  Icons.person_search_outlined,
-                  color: AppColors.primaryBlue,
-                  size: 22,
-                ),
+                onSelectTaluka: () => _showTalukaPicker(context, provider),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Community Lost & Found',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            color: AppColors.primaryNavy,
-                          ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Report or search lost & found items in $taluka',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
+              Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 24),
+                child: ResponsiveContentContainer(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _LocationPermissionIssueBanner(
+                        locationStatus: provider.locationStatus,
+                        errorMessage: provider.locationErrorMessage,
+                        onRefreshLocation: () => provider.refreshLocation(
+                          requestPermissionIfNeeded: true,
+                        ),
+                        onOpenAppSettings: provider.openLocationAppSettings,
+                        onOpenLocationSettings:
+                            provider.openDeviceLocationSettings,
+                        onSelectTaluka: () =>
+                            _showTalukaPicker(context, provider),
+                      ),
+                      OfflineSyncBanner(
+                        networkStatus: provider.networkStatus,
+                        isSyncing: provider.isBackgroundSyncing,
+                        pendingCount: provider.pendingSyncCount,
+                        failedCount: provider.failedSyncCount,
+                        lastSyncAt: provider.lastSyncAt,
+                        isShowingCachedData: provider.isOffline &&
+                            (provider.weather != null ||
+                                provider.floodRisk != null),
+                        onRetrySync: () {
+                          if (provider.pendingSyncCount > 0 ||
+                              provider.failedSyncCount > 0) {
+                            provider.syncPendingNow();
+                          } else {
+                            provider.refreshAllDashboardData();
+                          }
+                        },
+                      ),
+                      WeatherAndFloodSection(
+                        taluka: provider.selectedTaluka,
+                        weatherState: provider.weatherState,
+                        weather: provider.weather,
+                        weatherError: provider.weatherError,
+                        floodRiskState: provider.floodRiskState,
+                        floodRisk: provider.floodRisk,
+                        floodRiskError: provider.floodRiskError,
+                        isOfflineSession:
+                            auth.isOfflineSession || provider.isOffline,
+                        clock: widget.clock,
+                        onRetryWeather: () => provider.loadWeather(
+                          provider.selectedTaluka,
+                          force: true,
+                        ),
+                        onRetryFlood: () => provider.loadFloodRisk(
+                          provider.selectedTaluka,
+                          force: true,
+                        ),
+                        onConfigureServer: () =>
+                            _showServerConfigDialog(context, provider),
+                      ),
+                      const SizedBox(height: 14),
+                      ActiveAlertsSection(
+                        taluka: provider.selectedTaluka,
+                        alertsState: provider.alertsState,
+                        alerts: provider.alerts,
+                        districtAlerts: provider.districtAlerts,
+                        error: provider.alertsError,
+                        onRetry: () => provider.loadAlerts(
+                          provider.selectedTaluka,
+                          force: true,
+                        ),
+                        onViewAll: () => _openNotifications(context, provider),
+                        onViewAlertDetails: (alert) =>
+                            _showAlertDetails(context, alert),
+                      ),
+                      const SizedBox(height: 14),
+                      QuickActionsSection(
+                        sosDescription: provider.sosDescription,
+                        emergencyHelplines: provider.jurisdictionHelplines,
+                        helplineSubtitle: provider.isRatnagiriDistrict
+                            ? '24x7 ${provider.selectedTaluka}, District EOC & National Helplines'
+                            : '24x7 National & State Emergency Helplines',
+                        onOpenSos: () =>
+                            Navigator.of(context).pushNamed(AppRoutes.sos),
+                        onOpenReportIncident: () => provider.setTabIndex(2),
+                        onOpenSafeZones: () => provider.setTabIndex(3),
+                        onOpenDisasterMap: () => provider.setTabIndex(1),
+                      ),
+                      const SizedBox(height: 18),
+                      SafetyTipsSection(
+                        selectedCategory: provider.selectedSafetyCategory,
+                        doTips: provider.safetyDoTips,
+                        dontTips: provider.safetyDontTips,
+                        onSelectCategory: provider.setSafetyCategory,
+                        onViewAll: () => _openAllSafetyTips(context, provider),
+                      ),
+                      const SizedBox(height: 14),
+                      _LostFoundShortcutCard(
+                        taluka: provider.selectedTaluka,
+                        onTap: () => Navigator.of(context)
+                            .pushNamed(AppRoutes.lostFound),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const Icon(
-                Icons.chevron_right_rounded,
-                color: AppColors.textMuted,
               ),
             ],
           ),
@@ -395,90 +359,344 @@ class _LostFoundShortcutCard extends StatelessWidget {
   }
 }
 
-class _DashboardTopHeader extends StatelessWidget {
-  const _DashboardTopHeader({
+class _DashboardLandscapeHeader extends StatelessWidget {
+  const _DashboardLandscapeHeader({
     required this.greeting,
     required this.userName,
     required this.unreadAlertCount,
     required this.isOfflineSession,
+    required this.selectedTaluka,
+    required this.locationLabel,
+    required this.locationStatus,
+    required this.isRefreshingLocation,
     required this.onOpenNotifications,
     required this.onOpenProfile,
+    required this.onRefreshLocation,
+    required this.onSelectTaluka,
   });
 
   final String greeting;
   final String userName;
   final int unreadAlertCount;
   final bool isOfflineSession;
+  final String selectedTaluka;
+  final String? locationLabel;
+  final LocationStateStatus locationStatus;
+  final bool isRefreshingLocation;
   final VoidCallback onOpenNotifications;
   final VoidCallback onOpenProfile;
+  final VoidCallback onRefreshLocation;
+  final VoidCallback onSelectTaluka;
 
   @override
   Widget build(BuildContext context) {
-    final initial =
-        userName.isNotEmpty ? userName[0].toUpperCase() : 'C';
+    final isIssue = locationStatus == LocationStateStatus.denied ||
+        locationStatus == LocationStateStatus.deniedForever ||
+        locationStatus == LocationStateStatus.serviceDisabled ||
+        locationStatus == LocationStateStatus.error;
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
+    final hasSavedPlace = locationLabel != null && locationLabel!.isNotEmpty;
+    final displayPlace =
+        hasSavedPlace ? locationLabel! : '$selectedTaluka, Maharashtra';
+    final isBlockingDetect =
+        locationStatus == LocationStateStatus.loading && !hasSavedPlace;
+
+    return Stack(
       children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    '$greeting,',
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: AppColors.textSecondary,
-                          fontWeight: FontWeight.w500,
-                        ),
-                  ),
-                  if (isOfflineSession)
-                    const StatusBadge(
-                      label: 'Offline',
-                      color: AppColors.warningOrange,
-                      backgroundColor: AppColors.warningOrangeSoft,
-                      showDot: true,
-                    ),
+        Positioned.fill(
+          child: Image.asset(
+            AppConstants.headerLandscapeAssetPath,
+            fit: BoxFit.cover,
+            alignment: Alignment.centerRight,
+            cacheWidth: 1100,
+            errorBuilder: (_, _, _) => Container(
+              color: AppColors.primaryBlueSoft,
+            ),
+          ),
+        ),
+        Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  AppColors.background.withValues(alpha: 0.94),
+                  AppColors.background.withValues(alpha: 0.72),
+                  AppColors.background.withValues(alpha: 0.16),
+                ],
+                stops: const [0.0, 0.45, 1.0],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: 34,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  AppColors.background.withValues(alpha: 0.0),
+                  AppColors.background,
                 ],
               ),
-              const SizedBox(height: 4),
-              Text(
-                userName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                      color: AppColors.primaryNavy,
-                      fontWeight: FontWeight.w600,
-                    ),
+            ),
+          ),
+        ),
+        SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+            child: ResponsiveContentContainer(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(top: 3),
+                        child: Icon(
+                          Icons.location_on_rounded,
+                          color: AppColors.primaryBlue,
+                          size: 22,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  '$greeting,',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                        color: AppColors.textSecondary,
+                                        fontWeight: FontWeight.w500,
+                                        fontSize: 13.5,
+                                      ),
+                                ),
+                                if (isOfflineSession)
+                                  const StatusBadge(
+                                    label: 'Offline',
+                                    color: AppColors.warningOrange,
+                                    backgroundColor:
+                                        AppColors.warningOrangeSoft,
+                                    showDot: true,
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 1),
+                            Text(
+                              userName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .headlineSmall
+                                  ?.copyWith(
+                                    color: AppColors.primaryNavy,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 20,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      _HeaderIconButton(
+                        tooltip: 'Notifications',
+                        onTap: onOpenNotifications,
+                        badgeCount: unreadAlertCount,
+                        child: const Icon(
+                          Icons.notifications_none_rounded,
+                          size: 21,
+                          color: AppColors.primaryNavy,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _HeaderIconButton(
+                        tooltip: 'Profile',
+                        onTap: onOpenProfile,
+                        child: const Icon(
+                          Icons.person_outline_rounded,
+                          size: 21,
+                          color: AppColors.primaryNavy,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final showSystemPill = constraints.maxWidth >= 420;
+                      return Row(
+                        children: [
+                          Expanded(
+                            flex: 5,
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: InkWell(
+                                    onTap: onSelectTaluka,
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 4,
+                                        horizontal: 2,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            isIssue
+                                                ? Icons.location_off_outlined
+                                                : Icons.location_on_outlined,
+                                            size: 16,
+                                            color: isIssue
+                                                ? AppColors.warningOrange
+                                                : AppColors.primaryBlue,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              isBlockingDetect
+                                                  ? 'Detecting location...'
+                                                  : displayPlace,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .titleSmall
+                                                  ?.copyWith(
+                                                    color:
+                                                        AppColors.primaryNavy,
+                                                    fontSize: 13,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          const Icon(
+                                            Icons.keyboard_arrow_down_rounded,
+                                            size: 17,
+                                            color: AppColors.textSecondary,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                if (isBlockingDetect || isRefreshingLocation)
+                                  const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: AppColors.primaryBlue,
+                                    ),
+                                  )
+                                else
+                                  Tooltip(
+                                    message: 'Refresh GPS location',
+                                    child: InkWell(
+                                      onTap: onRefreshLocation,
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: const Padding(
+                                        padding: EdgeInsets.all(4),
+                                        child: Icon(
+                                          Icons.my_location_rounded,
+                                          size: 15,
+                                          color: AppColors.primaryNavy,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          if (showSystemPill) ...[
+                            const SizedBox(width: 8),
+                            Flexible(
+                              flex: 4,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.primaryNavy
+                                      .withValues(alpha: 0.72),
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.2),
+                                  ),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.verified_user_outlined,
+                                      color: Colors.white,
+                                      size: 13,
+                                    ),
+                                    SizedBox(width: 5),
+                                    Flexible(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            'Konkan Disaster Alert System',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w700,
+                                              height: 1.15,
+                                            ),
+                                          ),
+                                          Text(
+                                            'Stay Safe • Stay Prepared',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: Color(0xFFD6E4F5),
+                                              fontSize: 8.5,
+                                              fontWeight: FontWeight.w500,
+                                              height: 1.15,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
+                ],
               ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 12),
-        _HeaderIconButton(
-          tooltip: 'Notifications',
-          onTap: onOpenNotifications,
-          badgeCount: unreadAlertCount,
-          child: const Icon(
-            Icons.notifications_none_rounded,
-            size: 22,
-            color: AppColors.primaryNavy,
-          ),
-        ),
-        const SizedBox(width: 8),
-        _HeaderIconButton(
-          tooltip: 'Profile',
-          onTap: onOpenProfile,
-          child: Text(
-            initial,
-            style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                  color: AppColors.primaryNavy,
-                  fontWeight: FontWeight.w600,
-                ),
+            ),
           ),
         ),
       ],
@@ -506,41 +724,52 @@ class _HeaderIconButton extends StatelessWidget {
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          Material(
-            color: AppColors.surface,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(AppTheme.radiusControl),
-              side: const BorderSide(color: AppColors.border),
+          Container(
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              boxShadow: [
+                BoxShadow(
+                  color: Color(0x18102A43),
+                  blurRadius: 8,
+                  offset: Offset(0, 2),
+                ),
+              ],
             ),
-            child: InkWell(
-              onTap: onTap,
-              borderRadius: BorderRadius.circular(AppTheme.radiusControl),
-              child: SizedBox(
-                width: 44,
-                height: 44,
-                child: Center(child: child),
+            child: Material(
+              color: Colors.white.withValues(alpha: 0.92),
+              shape: const CircleBorder(
+                side: BorderSide(color: Color(0x33FFFFFF)),
+              ),
+              child: InkWell(
+                onTap: onTap,
+                customBorder: const CircleBorder(),
+                child: SizedBox(
+                  width: 40,
+                  height: 40,
+                  child: Center(child: child),
+                ),
               ),
             ),
           ),
           if (badgeCount > 0)
             Positioned(
-              top: -4,
-              right: -4,
+              top: -2,
+              right: -2,
               child: Container(
                 constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
                 padding: const EdgeInsets.symmetric(horizontal: 5),
                 decoration: BoxDecoration(
                   color: AppColors.emergencyRed,
                   borderRadius: BorderRadius.circular(9),
-                  border: Border.all(color: AppColors.background, width: 1.5),
+                  border: Border.all(color: Colors.white, width: 1.5),
                 ),
                 alignment: Alignment.center,
                 child: Text(
                   badgeCount > 9 ? '9+' : '$badgeCount',
                   style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
                     fontFeatures: [FontFeature.tabularFigures()],
                   ),
                 ),
@@ -552,12 +781,9 @@ class _HeaderIconButton extends StatelessWidget {
   }
 }
 
-class _LocationBanner extends StatelessWidget {
-  const _LocationBanner({
-    required this.selectedTaluka,
-    required this.locationLabel,
+class _LocationPermissionIssueBanner extends StatelessWidget {
+  const _LocationPermissionIssueBanner({
     required this.locationStatus,
-    required this.isRefreshingLocation,
     required this.errorMessage,
     required this.onRefreshLocation,
     required this.onOpenAppSettings,
@@ -565,10 +791,7 @@ class _LocationBanner extends StatelessWidget {
     required this.onSelectTaluka,
   });
 
-  final String selectedTaluka;
-  final String? locationLabel;
   final LocationStateStatus locationStatus;
-  final bool isRefreshingLocation;
   final String? errorMessage;
   final VoidCallback onRefreshLocation;
   final VoidCallback onOpenAppSettings;
@@ -582,166 +805,162 @@ class _LocationBanner extends StatelessWidget {
         locationStatus == LocationStateStatus.serviceDisabled ||
         locationStatus == LocationStateStatus.error;
 
-    final hasSavedPlace = locationLabel != null && locationLabel!.isNotEmpty;
-    final displayPlace = hasSavedPlace
-        ? locationLabel!
-        : '$selectedTaluka, Maharashtra';
-    final isBlockingDetect =
-        locationStatus == LocationStateStatus.loading && !hasSavedPlace;
+    if (!isIssue || errorMessage == null) {
+      return const SizedBox.shrink();
+    }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              isIssue
-                  ? Icons.location_off_outlined
-                  : Icons.location_on_outlined,
-              size: 18,
-              color: isIssue
-                  ? AppColors.warningOrange
-                  : AppColors.primaryBlue,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                isBlockingDetect
-                    ? 'Detecting current location...'
-                    : displayPlace,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: AppColors.primaryNavy,
-                    ),
-              ),
-            ),
-            if (isBlockingDetect)
-              const SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: AppColors.primaryBlue,
-                ),
-              )
-            else ...[
-              if (isRefreshingLocation)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6),
-                  child: SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.8,
-                      color: AppColors.primaryBlue,
-                    ),
-                  ),
-                )
-              else
-                IconButton(
-                  tooltip: 'Refresh GPS location',
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                  padding: EdgeInsets.zero,
-                  onPressed: onRefreshLocation,
-                  icon: const Icon(
-                    Icons.my_location_rounded,
-                    size: 17,
+            Text(
+              errorMessage!,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: AppColors.textSecondary,
                   ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (locationStatus == LocationStateStatus.deniedForever)
+                  OutlinedButton(
+                    onPressed: onOpenAppSettings,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 32),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: const Text('Open Settings'),
+                  )
+                else if (locationStatus == LocationStateStatus.serviceDisabled)
+                  OutlinedButton(
+                    onPressed: onOpenLocationSettings,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 32),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: const Text('Enable Location'),
+                  )
+                else
+                  OutlinedButton(
+                    onPressed: onRefreshLocation,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 32),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: const Text('Retry GPS'),
+                  ),
+                TextButton(
+                  onPressed: onSelectTaluka,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  child: const Text('Select Taluka'),
                 ),
-              const SizedBox(width: 4),
-              TextButton(
-                onPressed: onSelectTaluka,
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(0, 32),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: const Text('Change'),
-              ),
-            ],
+              ],
+            ),
           ],
         ),
-        if (isIssue && errorMessage != null) ...[
-          const SizedBox(height: 8),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: AppColors.surface,
-              borderRadius: BorderRadius.circular(AppTheme.radiusControl),
-              border: Border.all(color: AppColors.border),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      ),
+    );
+  }
+}
+
+class _LostFoundShortcutCard extends StatelessWidget {
+  const _LostFoundShortcutCard({
+    required this.taluka,
+    required this.onTap,
+  });
+
+  final String taluka;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+        boxShadow: const [
+          BoxShadow(
+            color: AppColors.cardShadow,
+            blurRadius: 10,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(18),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
               children: [
-                Text(
-                  errorMessage!,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: AppColors.textSecondary,
-                      ),
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: AppColors.primaryBlueSoft,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(
+                    Icons.groups_rounded,
+                    color: AppColors.primaryBlue,
+                    size: 24,
+                  ),
                 ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    if (locationStatus == LocationStateStatus.deniedForever)
-                      OutlinedButton(
-                        onPressed: onOpenAppSettings,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(0, 32),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                        ),
-                        child: const Text('Open Settings'),
-                      )
-                    else if (locationStatus ==
-                        LocationStateStatus.serviceDisabled)
-                      OutlinedButton(
-                        onPressed: onOpenLocationSettings,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(0, 32),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                        ),
-                        child: const Text('Enable Location'),
-                      )
-                    else
-                      OutlinedButton(
-                        onPressed: onRefreshLocation,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(0, 32),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                        ),
-                        child: const Text('Retry GPS'),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Community Lost & Found',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              color: AppColors.primaryNavy,
+                              fontWeight: FontWeight.w700,
+                            ),
                       ),
-                    TextButton(
-                      onPressed: onSelectTaluka,
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(0, 32),
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Report or search lost & found items in $taluka',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
-                      child: const Text('Select Taluka'),
-                    ),
-                  ],
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  color: AppColors.textMuted,
                 ),
               ],
             ),
           ),
-        ],
-      ],
+        ),
+      ),
     );
   }
 }
@@ -814,7 +1033,7 @@ class _AlertDetailSheet extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              '${alert.taluka} • ${alert.basin} • ${alert.issuedAtLabel}',
+              '${alert.taluka} • ${alert.basin} • ${alert.issuedAtLabel} • ${alert.issuingAuthority}',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: AppColors.primaryBlue,
                     fontWeight: FontWeight.w500,

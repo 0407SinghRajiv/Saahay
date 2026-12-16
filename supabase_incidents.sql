@@ -46,9 +46,13 @@ CREATE TABLE IF NOT EXISTS public.incidents (
     authority_notes TEXT,
     verified_by TEXT,
     verified_at TIMESTAMPTZ,
+    client_request_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.incidents
+    ADD COLUMN IF NOT EXISTS client_request_id TEXT;
 
 -- 2. CREATE TABLE: public.incident_evidence
 CREATE TABLE IF NOT EXISTS public.incident_evidence (
@@ -66,10 +70,16 @@ CREATE TABLE IF NOT EXISTS public.incident_evidence (
 
 -- 3. INDEXES
 CREATE INDEX IF NOT EXISTS idx_incidents_user_id ON public.incidents(user_id);
+CREATE INDEX IF NOT EXISTS idx_incidents_user_created ON public.incidents(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidents_taluka ON public.incidents(taluka);
+CREATE INDEX IF NOT EXISTS idx_incidents_taluka_status_created ON public.incidents(taluka, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidents_category ON public.incidents(category);
 CREATE INDEX IF NOT EXISTS idx_incidents_status ON public.incidents(status);
+CREATE INDEX IF NOT EXISTS idx_incidents_status_created ON public.incidents(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidents_created_at ON public.incidents(created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_user_client_req
+    ON public.incidents(user_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_incident_evidence_incident_id ON public.incident_evidence(incident_id);
 CREATE INDEX IF NOT EXISTS idx_incident_evidence_user_id ON public.incident_evidence(user_id);
 

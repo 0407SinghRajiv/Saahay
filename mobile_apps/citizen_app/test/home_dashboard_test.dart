@@ -17,6 +17,7 @@ import 'package:sahaay_citizen/features/authentication/data/models/auth_session_
 import 'package:sahaay_citizen/features/authentication/data/models/citizen_user_model.dart';
 import 'package:sahaay_citizen/features/authentication/domain/repositories/auth_repository.dart';
 import 'package:sahaay_citizen/features/authentication/presentation/providers/auth_provider.dart';
+import 'package:sahaay_citizen/features/dashboard/widgets/active_alerts_section.dart';
 import 'package:sahaay_citizen/features/dashboard/widgets/safety_tips_section.dart';
 import 'package:sahaay_citizen/features/dashboard/widgets/weather_flood_section.dart';
 import 'package:sahaay_citizen/models/flood_risk_model.dart';
@@ -163,7 +164,22 @@ SahaayApiService _buildMockApiService({
           'danger_percentage': 65.8,
           'provider': 'Copernicus GloFAS / ECMWF via Open-Meteo',
           'last_updated': DateTime.now().toIso8601String(),
-          'forecast_7days': const [],
+          'forecast_7days': [
+            {
+              'date': '2026-12-10',
+              'discharge_max_m3s': riverStatus == 'DANGER' ? 128.4 : 62.5,
+              'discharge_mean_m3s': 55.0,
+              'status': riverStatus,
+              'is_peak': true,
+            },
+            {
+              'date': '2026-12-11',
+              'discharge_max_m3s': 58.2,
+              'discharge_mean_m3s': 50.0,
+              'status': 'WARNING',
+              'is_peak': false,
+            },
+          ],
         }),
         200,
       );
@@ -235,6 +251,16 @@ SahaayApiService _buildMockApiService({
 
     if (path == '/shelters') {
       return http.Response(jsonEncode(const []), 200);
+    }
+
+    if (path == '/sos') {
+      return http.Response(
+        jsonEncode({
+          'success': true,
+          'sos': {'id': 'SOS-001', 'status': 'PENDING'},
+        }),
+        200,
+      );
     }
 
     return http.Response('{}', 404);
@@ -373,11 +399,11 @@ void main() {
         expect(find.text('42.5 mm'), findsOneWidget);
         expect(find.text('19 km/h'), findsOneWidget);
 
-        // 8. Flood risk from backend inside unified Weather & Flood Watch card
-        expect(find.text('Flood Risk: MODERATE'), findsOneWidget);
-        expect(find.text('Moderate Risk'), findsOneWidget);
+        // 8. Flood risk & river trend from backend
+        expect(find.text('MODERATE RISK'), findsOneWidget);
         expect(find.text('Bhatye / Kajali Basin'), findsOneWidget);
         expect(find.text('62.5 m³/s'), findsOneWidget);
+        expect(find.text('River Level Trend'), findsOneWidget);
 
         // 9. Active Alert card + View Details modal
         expect(
@@ -419,9 +445,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // 11. Quick Actions -> Emergency Contacts shows clean description & full modal
-        final contactsTile = find.text('Emergency Contacts');
+        final contactsTile = find.text('Emergency\nContacts');
         await tester.ensureVisible(contactsTile);
-        expect(find.text('Emergency helplines'), findsOneWidget);
         await tester.tap(contactsTile);
         await tester.pumpAndSettle();
         expect(find.text('112'), findsOneWidget);
@@ -431,7 +456,7 @@ void main() {
 
         // 12. Bottom Navigation bar has all 5 required tabs
         expect(find.text('Home'), findsOneWidget);
-        expect(find.text('Disaster Map'), findsWidgets);
+        expect(find.text('Map'), findsOneWidget);
         expect(find.text('Report'), findsOneWidget);
         expect(find.text('Safe Zones'), findsOneWidget);
         expect(find.text('Profile'), findsOneWidget);
@@ -564,13 +589,25 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Pune, Maharashtra'), findsOneWidget);
-        expect(find.textContaining('24x7 helplines for Pune'), findsOneWidget);
-        expect(find.textContaining('Ratnagiri EOC'), findsNothing);
         expect(find.text('Weather unavailable • Request timed out'), findsOneWidget);
         expect(find.text('Flood risk unavailable • Request timed out'), findsOneWidget);
         expect(find.text('Unable to load alerts'), findsOneWidget);
         expect(find.text('No active alerts in your area'), findsNothing);
         expect(find.text('Server URL'), findsOneWidget);
+
+        // Verify outside-district Emergency Contacts modal drops Ratnagiri EOC
+        final contactsBtn = find.text('Emergency\nContacts');
+        await tester.ensureVisible(contactsBtn);
+        await tester.tap(contactsBtn);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('24x7 National & State Emergency Helplines'),
+          findsOneWidget,
+        );
+        expect(find.text('Ratnagiri District EOC'), findsNothing);
+        expect(find.text('112'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
+        await tester.pumpAndSettle();
       },
     );
 
@@ -759,9 +796,10 @@ void main() {
             ),
           ),
         );
+        expect(find.text('LIVE'), findsOneWidget);
         expect(find.text('Live'), findsOneWidget);
         expect(find.text('Updated 2m ago'), findsOneWidget);
-        expect(find.text('Live • Updated 3m ago'), findsOneWidget);
+        expect(find.text('Updated 3m ago'), findsOneWidget);
 
         // 2. Cached reading with missing timestamp does NOT fabricate "Updated just now"
         await tester.pumpWidget(
@@ -806,9 +844,9 @@ void main() {
             ),
           ),
         );
+        expect(find.text('CACHED'), findsOneWidget);
         expect(find.text('Cached'), findsOneWidget);
-        expect(find.text('Timestamp unavailable'), findsOneWidget);
-        expect(find.text('Cached • Timestamp unavailable'), findsOneWidget);
+        expect(find.text('Timestamp unavailable'), findsNWidgets(2));
         expect(find.textContaining('Updated just now'), findsNothing);
 
         // 3. Stale non-cached reading (>30m old)
@@ -848,9 +886,9 @@ void main() {
             ),
           ),
         );
+        expect(find.text('STALE'), findsOneWidget);
         expect(find.text('Stale'), findsOneWidget);
-        expect(find.text('Updated 45m ago'), findsOneWidget);
-        expect(find.text('Stale • Updated 45m ago'), findsOneWidget);
+        expect(find.text('Updated 45m ago'), findsNWidgets(2));
       },
     );
 
@@ -927,7 +965,13 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Unable to load alerts'), findsOneWidget);
-        expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(ActiveAlertsSection),
+            matching: find.byIcon(Icons.warning_amber_rounded),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('No active alerts in your area'), findsNothing);
 
         // Retry after backend recovers
@@ -980,7 +1024,7 @@ void main() {
           'Bridge Ward 4',
         );
 
-        await tester.tap(find.text('Disaster Map').last);
+        await tester.tap(find.text('Map').last);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull, reason: 'Disaster Map tab');
         expect(find.text('Monitored Talukas & River Basins'), findsOneWidget);
@@ -1003,6 +1047,92 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Good Morning,'), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'Return to Home');
+      },
+    );
+
+    testWidgets(
+      'CombinedFloodRisk reports INSUFFICIENT DATA when telemetry & ML are unavailable, and Heatwave tips render on selection',
+      (WidgetTester tester) async {
+        expect(
+          CombinedFloodRisk(fetchedAt: DateTime.now()).resolvedRiskLevel,
+          FloodRiskLevel.insufficientData,
+        );
+
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(
+          SahaayCitizenApp(
+            authRepository: _StubAuthRepository(),
+            apiService: _buildMockApiService(),
+            locationService: _FakeLocationService(
+              const LocationFetchResult(
+                status: LocationStateStatus.granted,
+                latitude: 17.53,
+                longitude: 73.52,
+              ),
+            ),
+            cacheService: DashboardCacheService(),
+            clock: () => DateTime(2026, 12, 11, 10, 0),
+            initialRoute: AppRoutes.home,
+            initialAuthenticatedUser: citizen,
+            initialAuthStatus: AuthStatus.authenticated,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final heatwaveChip = find.text('Heatwave');
+        await tester.ensureVisible(heatwaveChip);
+        await tester.tap(heatwaveChip);
+        await tester.pumpAndSettle();
+        expect(find.text('Heatwave Safety Tips'), findsOneWidget);
+        expect(find.textContaining('ORS or buttermilk'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'SOS workflow asks confirmation, captures GPS, and confirms backend delivery',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(
+          SahaayCitizenApp(
+            authRepository: _StubAuthRepository(),
+            apiService: _buildMockApiService(),
+            locationService: _FakeLocationService(
+              const LocationFetchResult(
+                status: LocationStateStatus.granted,
+                latitude: 17.53,
+                longitude: 73.52,
+              ),
+            ),
+            cacheService: DashboardCacheService(),
+            clock: () => DateTime(2026, 12, 11, 10, 0),
+            initialRoute: AppRoutes.home,
+            initialAuthenticatedUser: citizen,
+            initialAuthStatus: AuthStatus.authenticated,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final sosAction = find.text('SOS');
+        await tester.ensureVisible(sosAction);
+        await tester.tap(sosAction);
+        await tester.pumpAndSettle();
+
+        final sendSosBtn = find.widgetWithText(FilledButton, 'Send SOS');
+        await tester.ensureVisible(sendSosBtn);
+        await tester.tap(sendSosBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Confirm Emergency SOS'), findsOneWidget);
+        await tester.tap(find.text('Confirm & Send SOS'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('SOS Confirmed by EOC (Ref: SOS-001)'), findsOneWidget);
       },
     );
   });

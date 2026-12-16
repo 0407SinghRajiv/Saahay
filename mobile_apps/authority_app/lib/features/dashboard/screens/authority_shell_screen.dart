@@ -11,9 +11,14 @@ import '../../sos_management/screens/sos_requests_screen.dart';
 import 'authority_dashboard_screen.dart';
 
 /// Adaptive Command Center shell for phone and tablet Android layouts.
-class AuthorityShellScreen extends StatelessWidget {
+class AuthorityShellScreen extends StatefulWidget {
   const AuthorityShellScreen({super.key});
 
+  @override
+  State<AuthorityShellScreen> createState() => _AuthorityShellScreenState();
+}
+
+class _AuthorityShellScreenState extends State<AuthorityShellScreen> {
   static const List<Widget> _pages = [
     AuthorityDashboardScreen(),
     LiveMonitoringScreen(embedded: true),
@@ -21,6 +26,15 @@ class AuthorityShellScreen extends StatelessWidget {
     IncidentManagementScreen(embedded: true),
     AuthorityProfileScreen(embedded: true),
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.read<AuthorityAppProvider>().initializeCommandCenter();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {

@@ -6,6 +6,7 @@ import '../../../core/constants/app_routes.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../providers/authority_app_provider.dart';
+import '../../../widgets/authority_offline_banner.dart';
 import '../../../widgets/command_status_badge.dart';
 import '../../../widgets/kpi_metric_card.dart';
 import '../../../widgets/sahaay_command_logo.dart';
@@ -58,18 +59,30 @@ class AuthorityDashboardScreen extends StatelessWidget {
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: ResponsiveUtils.pagePadding(context),
-          child: ResponsiveContentContainer(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _CommandHeaderBanner(
-                  officerName: provider.profile.name,
-                  role: provider.profile.role,
-                  onPublishAlert: () =>
-                      Navigator.of(context).pushNamed(AppRoutes.publishAlerts),
-                ),
+        child: RefreshIndicator(
+          onRefresh: provider.refreshCommandDashboard,
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: ResponsiveUtils.pagePadding(context),
+            child: ResponsiveContentContainer(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AuthorityOfflineBanner(
+                    networkStatus: provider.networkStatus,
+                    isSyncing: provider.isSyncing,
+                    pendingCount: provider.pendingSyncCount,
+                    failedCount: provider.failedSyncCount,
+                    lastSyncAt: provider.lastSyncAt,
+                    isShowingCached: provider.isShowingCached,
+                    onRetrySync: provider.syncPendingNow,
+                  ),
+                  _CommandHeaderBanner(
+                    officerName: provider.profile.name,
+                    role: provider.profile.role,
+                    onPublishAlert: () =>
+                        Navigator.of(context).pushNamed(AppRoutes.publishAlerts),
+                  ),
                 const SizedBox(height: 18),
                 Text(
                   'Operational KPIs (Sample)',
@@ -191,6 +204,7 @@ class AuthorityDashboardScreen extends StatelessWidget {
               ],
             ),
           ),
+        ),
         ),
       ),
     );

@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sahaay_citizen/app.dart';
 import 'package:sahaay_citizen/core/constants/app_routes.dart';
 import 'package:sahaay_citizen/core/errors/auth_exception.dart';
@@ -425,6 +426,9 @@ void main() {
 
   group('Widget Integration: Auth Flows, Route Guards, Verification & Session Expiry',
       () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+    });
     testWidgets('unauthenticated user is blocked from protected /home route',
         (WidgetTester tester) async {
       final repo = _MockAuthRepository();
@@ -438,7 +442,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Need Immediate Rescue?'), findsNothing);
+      expect(find.text('Emergency Quick Actions'), findsNothing);
       expect(find.text('Welcome Back'), findsOneWidget);
     });
 
@@ -467,7 +471,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Welcome Back'), findsNothing);
-      expect(find.text('Need Immediate Rescue?'), findsOneWidget);
+      expect(find.text('Emergency Quick Actions'), findsOneWidget);
     });
 
     testWidgets(
@@ -525,7 +529,7 @@ void main() {
       expect(registeredRole, equals('resident'));
       expect(find.text('Verification Email Sent'), findsOneWidget);
       expect(find.textContaining('meera.patil@gmail.com'), findsWidgets);
-      expect(find.text('Need Immediate Rescue?'), findsNothing);
+      expect(find.text('Emergency Quick Actions'), findsNothing);
     });
 
     testWidgets('incorrect credentials and authority role rejections display clear error',
@@ -583,7 +587,7 @@ void main() {
         find.textContaining('Authority accounts are not permitted'),
         findsOneWidget,
       );
-      expect(find.text('Need Immediate Rescue?'), findsNothing);
+      expect(find.text('Emergency Quick Actions'), findsNothing);
     });
 
     testWidgets('expired session redirects authenticated user back to Login',
@@ -609,7 +613,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Need Immediate Rescue?'), findsOneWidget);
+      expect(find.text('Emergency Quick Actions'), findsOneWidget);
 
       // Simulate session expiration event from AuthRepository stream
       repo.controller.add(

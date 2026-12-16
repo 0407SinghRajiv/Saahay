@@ -8,6 +8,7 @@ import '../../../core/utils/responsive_utils.dart';
 import '../../../models/safe_zone_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../services/location_service.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/status_badge.dart';
 
 /// Nearby Safe Zones & shelter locator connected to Supabase `public.safe_zones`.
@@ -135,6 +136,21 @@ class _NearbySafeZonesScreenState extends State<NearbySafeZonesScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  OfflineSyncBanner(
+                    networkStatus: provider.networkStatus,
+                    isSyncing: provider.isBackgroundSyncing,
+                    pendingCount: provider.pendingSyncCount,
+                    failedCount: provider.failedSyncCount,
+                    lastSyncAt:
+                        provider.sheltersSyncedAt ?? provider.lastSyncAt,
+                    isShowingCachedData: provider.isSheltersCached,
+                    onRetrySync: () => provider.loadShelters(force: true),
+                  ),
+                  SyncTimestampChip(
+                    syncedAt: provider.sheltersSyncedAt,
+                    isCached: provider.isSheltersCached,
+                    isSyncing: provider.sheltersState == DataLoadState.loading,
+                  ),
                   _SafeZoneMapSummaryCard(
                     taluka: selectedTaluka,
                     shelterCount: allZones.length,

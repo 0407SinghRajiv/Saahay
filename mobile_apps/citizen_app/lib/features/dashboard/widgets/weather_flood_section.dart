@@ -7,13 +7,15 @@ import '../../../models/flood_risk_model.dart';
 import '../../../models/weather_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../widgets/status_badge.dart';
+import 'dashboard_illustrations.dart';
 
-/// Unified, single-card Weather & Flood Watch dashboard section.
-///
-/// Combines local Open-Meteo weather (`/weather/{taluka}`) with backend
-/// ECMWF GloFAS river telemetry (`/river-telemetry/{taluka}`) and ML flood
-/// classification (`/predict`) without inventing metrics or hiding API errors.
-class WeatherAndFloodSection extends StatelessWidget {
+enum _TrendWindow { sevenDay, sixHours, twentyFourHours }
+
+/// Redesigned Weather Hero Card + River Monitoring Card + River Level Trend Card
+/// matching the SAHAAY reference dashboard while strictly rendering genuine
+/// backend weather (`/weather/{taluka}`), GloFAS river telemetry
+/// (`/river-telemetry/{taluka}`), and ML flood predictions (`/predict`).
+class WeatherAndFloodSection extends StatefulWidget {
   const WeatherAndFloodSection({
     super.key,
     required this.taluka,
@@ -25,6 +27,7 @@ class WeatherAndFloodSection extends StatelessWidget {
     required this.floodRiskError,
     required this.onRetryWeather,
     required this.onRetryFlood,
+    this.isOfflineSession = false,
     this.onConfigureServer,
     this.clock,
   });
@@ -38,95 +41,332 @@ class WeatherAndFloodSection extends StatelessWidget {
   final String? floodRiskError;
   final VoidCallback onRetryWeather;
   final VoidCallback onRetryFlood;
+  final bool isOfflineSession;
   final VoidCallback? onConfigureServer;
   final DateTime Function()? clock;
 
-  IconData _weatherIcon(TalukaWeather w) {
-    if (w.rainfall24hMm >= 15.0) return Icons.thunderstorm_outlined;
-    if (w.rainfall24hMm >= 0.5) return Icons.water_drop_outlined;
-    if (w.humidityPercent >= 85.0) return Icons.cloud_outlined;
-    return Icons.wb_sunny_outlined;
-  }
+  @override
+  State<WeatherAndFloodSection> createState() => _WeatherAndFloodSectionState();
+}
 
-  (Color color, Color softColor) _colorsForRisk(FloodRiskLevel level) {
-    return switch (level) {
-      FloodRiskLevel.low => (AppColors.safeGreen, AppColors.safeGreenSoft),
-      FloodRiskLevel.moderate => (
-          AppColors.warningYellow,
-          AppColors.warningYellowSoft,
+class _WeatherAndFloodSectionState extends State<WeatherAndFloodSection> {
+  _TrendWindow _trendWindow = _TrendWindow.sevenDay;
+
+  void _showRiverDetailsSheet(
+    BuildContext context,
+    CombinedFloodRisk risk,
+    String taluka,
+  ) {
+    final river = risk.riverTelemetry;
+    final ml = risk.mlPrediction;
+    final level = risk.resolvedRiskLevel;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  FloodRiskShieldBadge(level: level, size: 36),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          river != null && river.riverBasin.isNotEmpty
+                              ? river.riverBasin
+                              : '$taluka Basin',
+                          style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                                color: AppColors.primaryNavy,
+                              ),
+                        ),
+                        Text(
+                          risk.sourceAttribution,
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _DetailRow(
+                      label: 'Resolved Status',
+                      value: level.dashboardHeadline,
+                    ),
+                    if (river != null && river.hasDischargeMeasurement) ...[
+                      _DetailRow(
+                        label: 'Official River Flow',
+                        value:
+                            '${river.currentPeakDischargeM3s.toStringAsFixed(1)} m³/s (${river.currentLitersPerSec} L/s)',
+                      ),
+                      if (river.hasVerifiedThresholds)
+                        _DetailRow(
+                          label: 'Verified Thresholds',
+                          value:
+                              'Warning ${river.warningThresholdM3s.round()} m³/s • Danger ${river.dangerThresholdM3s.round()} m³/s',
+                        ),
+                      _DetailRow(
+                        label: 'Telemetry Provider',
+                        value: river.provider,
+                      ),
+                    ] else
+                      const _DetailRow(
+                        label: 'Official River Gauge',
+                        value: 'Unavailable for this update',
+                      ),
+                    if (ml != null)
+                      _DetailRow(
+                        label: 'AI Flood Model',
+                        value:
+                            '${ml.riskLevel} (${ml.probability.toStringAsFixed(0)}% probability)',
+                      ),
+                  ],
+                ),
+              ),
+              if (river != null && river.description.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  river.description,
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+              ],
+            ],
+          ),
         ),
-      FloodRiskLevel.high => (
-          AppColors.warningOrange,
-          AppColors.warningOrangeSoft,
-        ),
-      FloodRiskLevel.critical => (
-          AppColors.emergencyRed,
-          AppColors.emergencyRedSoft,
-        ),
-    };
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final hasAnyTimeoutOrNetworkError =
-        (weatherState == DataLoadState.error && weather == null) ||
-            (floodRiskState == DataLoadState.error &&
-                (floodRisk == null || !floodRisk!.hasAnyData));
+        (widget.weatherState == DataLoadState.error && widget.weather == null) ||
+            (widget.floodRiskState == DataLoadState.error &&
+                (widget.floodRisk == null || !widget.floodRisk!.hasAnyData));
 
-    return Card(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _WeatherHeroCard(
+          taluka: widget.taluka,
+          weatherState: widget.weatherState,
+          weather: widget.weather,
+          weatherError: widget.weatherError,
+          riverTelemetry: widget.floodRisk?.riverTelemetry,
+          isOfflineSession: widget.isOfflineSession,
+          clock: widget.clock,
+          onRetryWeather: widget.onRetryWeather,
+        ),
+        const SizedBox(height: 12),
+        _FloodMonitoringCard(
+          taluka: widget.taluka,
+          floodRiskState: widget.floodRiskState,
+          floodRisk: widget.floodRisk,
+          floodRiskError: widget.floodRiskError,
+          isOfflineSession: widget.isOfflineSession,
+          clock: widget.clock,
+          onRetryFlood: widget.onRetryFlood,
+          onTapDetails: widget.floodRisk != null && widget.floodRisk!.hasAnyData
+              ? () => _showRiverDetailsSheet(
+                    context,
+                    widget.floodRisk!,
+                    widget.taluka,
+                  )
+              : null,
+        ),
+        const SizedBox(height: 12),
+        _RiverLevelTrendCard(
+          taluka: widget.taluka,
+          floodRiskState: widget.floodRiskState,
+          river: widget.floodRisk?.riverTelemetry,
+          trendWindow: _trendWindow,
+          onSelectWindow: (w) => setState(() => _trendWindow = w),
+          onRetry: widget.onRetryFlood,
+        ),
+        if (hasAnyTimeoutOrNetworkError && widget.onConfigureServer != null) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: widget.onConfigureServer,
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: const Icon(Icons.settings_ethernet_rounded, size: 16),
+              label: const Text(
+                'Server URL',
+                style: TextStyle(fontSize: 12.5),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _WeatherHeroCard extends StatelessWidget {
+  const _WeatherHeroCard({
+    required this.taluka,
+    required this.weatherState,
+    required this.weather,
+    required this.weatherError,
+    required this.riverTelemetry,
+    required this.isOfflineSession,
+    required this.onRetryWeather,
+    this.clock,
+  });
+
+  final String taluka;
+  final DataLoadState weatherState;
+  final TalukaWeather? weather;
+  final String? weatherError;
+  final RiverTelemetry? riverTelemetry;
+  final bool isOfflineSession;
+  final VoidCallback onRetryWeather;
+  final DateTime Function()? clock;
+
+  String _conciseError(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return 'Weather unavailable';
+    final lower = raw.toLowerCase();
+    if (lower.contains('timed out')) return 'Weather unavailable • Request timed out';
+    if (lower.contains('reach') || lower.contains('connect')) {
+      return 'Weather unavailable • Server unreachable';
+    }
+    return 'Weather unavailable';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            AppColors.weatherBlueTop,
+            AppColors.weatherBlueBottom,
+          ],
+        ),
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x281976D2),
+            blurRadius: 16,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildWeatherSection(context),
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 16),
-              child: Divider(height: 1),
-            ),
-            _buildFloodSection(context),
-            if (hasAnyTimeoutOrNetworkError && onConfigureServer != null) ...[
-              const SizedBox(height: 12),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: onConfigureServer,
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 32),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: const Icon(Icons.settings_ethernet_rounded, size: 16),
-                  label: const Text(
-                    'Server URL',
-                    style: TextStyle(fontSize: 12.5),
-                  ),
-                ),
-              ),
-            ],
+            _buildWeatherBody(context),
+            const SizedBox(height: 14),
+            _RiverThresholdsStrip(riverTelemetry: riverTelemetry),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildWeatherSection(BuildContext context) {
+  Widget _buildWeatherBody(BuildContext context) {
     if (weatherState == DataLoadState.loading && weather == null) {
-      return const _CompactInlineStatus(
-        isLoading: true,
-        text: 'Loading weather data...',
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 20),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.white,
+              ),
+            ),
+            SizedBox(width: 12),
+            Text(
+              'Loading weather data...',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
       );
     }
 
     if (weather == null) {
-      return _CompactInlineStatus(
-        icon: Icons.cloud_off_outlined,
-        text: _conciseError(
-          weatherError,
-          fallback: 'Weather unavailable',
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(
+                Icons.cloud_off_outlined,
+                color: Colors.white,
+                size: 22,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                _conciseError(weatherError),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: onRetryWeather,
+              style: TextButton.styleFrom(
+                backgroundColor: Colors.white.withValues(alpha: 0.2),
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+              child: const Text('Retry'),
+            ),
+          ],
         ),
-        actionLabel: 'Retry',
-        onAction: onRetryWeather,
       );
     }
 
@@ -134,307 +374,200 @@ class WeatherAndFloodSection extends StatelessWidget {
     final now = (clock ?? DateTime.now)();
     final isStale = data.isCached || isDataStale(data.fetchedAt, now: now);
     final updatedLabel = formatUpdatedLabel(data.fetchedAt, now: now);
-    final riverFlow = floodRisk?.riverTelemetry?.currentPeakDischargeM3s;
+    final statusLabel = isOfflineSession
+        ? 'OFFLINE'
+        : (data.isCached
+            ? 'CACHED'
+            : (isStale ? 'STALE' : 'LIVE'));
+    final statusDotColor = (statusLabel == 'LIVE')
+        ? const Color(0xFF4ADE80)
+        : const Color(0xFFFBBF24);
 
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            Flexible(
+              child: Text(
+                updatedLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.85),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.22),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    '${data.temperatureC.toStringAsFixed(1)}°C',
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                          fontSize: 34,
-                          height: 1.0,
-                          letterSpacing: -0.6,
-                          color: AppColors.primaryNavy,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: statusDotColor,
+                      shape: BoxShape.circle,
+                    ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(width: 5),
                   Text(
-                    data.conditionLabel,
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: AppColors.textSecondary,
-                          fontWeight: FontWeight.w500,
-                        ),
+                    statusLabel,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.4,
+                    ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: AppColors.primaryBlueSoft,
-                    borderRadius: BorderRadius.circular(AppTheme.radiusInner),
-                  ),
-                  child: Icon(
-                    _weatherIcon(data),
-                    color: AppColors.primaryBlue,
-                    size: 22,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                _FreshnessTag(
-                  isCached: data.isCached,
-                  isStale: isStale,
-                ),
-              ],
             ),
           ],
         ),
         const SizedBox(height: 8),
-        Text(
-          updatedLabel,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: isStale ? AppColors.warningOrange : AppColors.textMuted,
-                fontSize: 12,
-                fontWeight: isStale ? FontWeight.w500 : FontWeight.w400,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-        ),
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 16),
-          child: Divider(height: 1),
-        ),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: _CompactMetricCell(
-                icon: Icons.water_drop_outlined,
-                label: 'Humidity',
-                value: '${data.humidityPercent.round()}%',
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: _CompactMetricCell(
-                icon: Icons.air_rounded,
-                label: 'Wind Speed',
-                value: '${data.windSpeedKmh.round()} km/h',
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: _CompactMetricCell(
-                icon: Icons.umbrella_outlined,
-                label: 'Precipitation (24h)',
-                value: '${data.rainfall24hMm.toStringAsFixed(1)} mm',
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: riverFlow != null
-                  ? _CompactMetricCell(
-                      icon: Icons.waves_outlined,
-                      label: 'River Discharge',
-                      value: '${riverFlow.toStringAsFixed(1)} m³/s',
-                    )
-                  : _CompactMetricCell(
-                      icon: Icons.schedule_outlined,
-                      label: 'Observed',
-                      value: _formatObservationClock(data.observationTime),
-                    ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final isVeryNarrow = constraints.maxWidth < 330;
+            final metricsRow = Row(
+              children: [
+                Expanded(
+                  child: _HeroMetricColumn(
+                    icon: Icons.water_drop_outlined,
+                    label: 'Humidity',
+                    value: '${data.humidityPercent.round()}%',
+                  ),
+                ),
+                const _HeroVerticalDivider(),
+                Expanded(
+                  child: _HeroMetricColumn(
+                    icon: Icons.air_rounded,
+                    label: 'Wind Speed',
+                    value: '${data.windSpeedKmh.round()} km/h',
+                  ),
+                ),
+                const _HeroVerticalDivider(),
+                Expanded(
+                  child: _HeroMetricColumn(
+                    icon: Icons.cloud_queue_rounded,
+                    label: 'Precipitation',
+                    value: '${data.rainfall24hMm.toStringAsFixed(1)} mm',
+                  ),
+                ),
+              ],
+            );
 
-  Widget _buildFloodSection(BuildContext context) {
-    if (floodRiskState == DataLoadState.loading && floodRisk == null) {
-      return const _CompactInlineStatus(
-        isLoading: true,
-        text: 'Loading flood-risk telemetry...',
-      );
-    }
-
-    if (floodRisk == null || !floodRisk!.hasAnyData) {
-      return _CompactInlineStatus(
-        icon: Icons.waves_outlined,
-        text: _conciseError(
-          floodRiskError,
-          fallback: 'Flood risk unavailable',
-        ),
-        actionLabel: 'Retry',
-        onAction: onRetryFlood,
-      );
-    }
-
-    final risk = floodRisk!;
-    final level = risk.resolvedRiskLevel;
-    final (color, softColor) = _colorsForRisk(level);
-    final river = risk.riverTelemetry;
-    final ml = risk.mlPrediction;
-    final now = (clock ?? DateTime.now)();
-    final timestamp = (!risk.isCached && risk.fetchedAt != null)
-        ? risk.fetchedAt
-        : (river?.lastUpdated ?? risk.fetchedAt);
-    final isStale = risk.isCached || isDataStale(timestamp, now: now);
-    final updatedLabel = formatUpdatedLabel(timestamp, now: now);
-    final freshnessPrefix = risk.isCached
-        ? 'Cached'
-        : (isStale ? 'Stale' : 'Live');
-
-    final gaugeRatio = river != null && river.dangerThresholdM3s > 0
-        ? (river.currentPeakDischargeM3s / river.dangerThresholdM3s)
-            .clamp(0.04, 1.0)
-        : (ml != null ? (ml.probability / 100.0).clamp(0.04, 1.0) : 0.1);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Flood Risk: ${level.label.toUpperCase()}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          color: AppColors.primaryNavy,
+            final tempCluster = Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Weather3DIllustration(
+                  rainfall24hMm: data.rainfall24hMm,
+                  humidityPercent: data.humidityPercent,
+                  size: isVeryNarrow ? 50 : 58,
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${data.temperatureC.toStringAsFixed(1)}°C',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: isVeryNarrow ? 26 : 30,
+                          fontWeight: FontWeight.w700,
+                          height: 1.05,
+                          letterSpacing: -0.6,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        data.conditionLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w600,
                         ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    river != null && river.riverBasin.isNotEmpty
-                        ? river.riverBasin
-                        : '$taluka Basin',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: AppColors.textSecondary,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Feels like ${data.resolvedFeelsLikeC.round()}°C',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.85),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w400,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
+                      ),
+                    ],
                   ),
+                ),
+              ],
+            );
+
+            if (isVeryNarrow) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  tempCluster,
+                  const SizedBox(height: 12),
+                  metricsRow,
                 ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            StatusBadge(
-              label: '${level.label} Risk',
-              color: color,
-              backgroundColor: softColor,
-              showDot: true,
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: gaugeRatio,
-            minHeight: 8,
-            backgroundColor: AppColors.surfaceSubtle,
-            color: color,
-          ),
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Text(
-              river != null
-                  ? 'Warn ${river.warningThresholdM3s.round()} • Danger ${river.dangerThresholdM3s.round()} m³/s'
-                  : (ml != null
-                      ? 'Model probability: ${ml.probability.toStringAsFixed(0)}%'
-                      : risk.statusSummary),
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    fontSize: 12,
-                    color: AppColors.textSecondary,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-            ),
-            Text(
-              '$freshnessPrefix • $updatedLabel',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    fontSize: 11.5,
-                    color: isStale
-                        ? AppColors.warningOrange
-                        : AppColors.textMuted,
-                    fontWeight: isStale ? FontWeight.w500 : FontWeight.w400,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-            ),
-          ],
+              );
+            }
+
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(flex: 5, child: tempCluster),
+                const SizedBox(width: 8),
+                Expanded(flex: 6, child: metricsRow),
+              ],
+            );
+          },
         ),
       ],
     );
-  }
-
-  String _formatObservationClock(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return 'Live';
-    final match = RegExp(r'(\d{2}:\d{2})').firstMatch(trimmed);
-    return match?.group(1) ?? trimmed;
-  }
-
-  String _conciseError(String? raw, {required String fallback}) {
-    if (raw == null || raw.trim().isEmpty) return fallback;
-    final lower = raw.toLowerCase();
-    if (lower.contains('timed out')) return '$fallback • Request timed out';
-    if (lower.contains('reach') || lower.contains('connect')) {
-      return '$fallback • Server unreachable';
-    }
-    return fallback;
   }
 }
 
-class _FreshnessTag extends StatelessWidget {
-  const _FreshnessTag({
-    required this.isCached,
-    required this.isStale,
-  });
-
-  final bool isCached;
-  final bool isStale;
+class _HeroVerticalDivider extends StatelessWidget {
+  const _HeroVerticalDivider();
 
   @override
   Widget build(BuildContext context) {
-    final (label, color, bgColor) = isCached
-        ? ('Cached', AppColors.warningOrange, AppColors.warningOrangeSoft)
-        : (isStale
-            ? ('Stale', AppColors.warningOrange, AppColors.warningOrangeSoft)
-            : ('Live', AppColors.safeGreen, AppColors.safeGreenSoft));
-
-    return StatusBadge(
-      label: label,
-      color: color,
-      backgroundColor: bgColor,
-      showDot: true,
+    return Container(
+      width: 1,
+      height: 38,
+      margin: const EdgeInsets.symmetric(horizontal: 4),
+      color: Colors.white.withValues(alpha: 0.22),
     );
   }
 }
 
-class _CompactMetricCell extends StatelessWidget {
-  const _CompactMetricCell({
+class _HeroMetricColumn extends StatelessWidget {
+  const _HeroMetricColumn({
     required this.icon,
     required this.label,
     required this.value,
@@ -446,43 +579,175 @@ class _CompactMetricCell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Icon(icon, size: 17, color: Colors.white.withValues(alpha: 0.9)),
+        const SizedBox(height: 4),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.82),
+            fontSize: 10.5,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(height: 2),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RiverThresholdsStrip extends StatelessWidget {
+  const _RiverThresholdsStrip({required this.riverTelemetry});
+
+  final RiverTelemetry? riverTelemetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasDischarge =
+        riverTelemetry != null && riverTelemetry!.hasDischargeMeasurement;
+    final hasThresholds =
+        riverTelemetry != null && riverTelemetry!.hasVerifiedThresholds;
+
+    final dischargeText = hasDischarge
+        ? '${riverTelemetry!.currentPeakDischargeM3s.toStringAsFixed(1)} m³/s'
+        : 'N/A';
+    final warnText = hasThresholds
+        ? '${riverTelemetry!.warningThresholdM3s.round()} m³/s'
+        : 'Unverified';
+    final dangerText = hasThresholds
+        ? '${riverTelemetry!.dangerThresholdM3s.round()} m³/s'
+        : 'Unverified';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _ThresholdCell(
+              icon: Icons.waves_rounded,
+              iconColor: AppColors.primaryBlue,
+              iconBg: AppColors.primaryBlueSoft,
+              label: 'River Discharge',
+              value: dischargeText,
+            ),
+          ),
+          Container(
+            width: 1,
+            height: 28,
+            color: AppColors.border,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+          ),
+          Expanded(
+            child: _ThresholdCell(
+              icon: Icons.warning_amber_rounded,
+              iconColor: AppColors.warningOrange,
+              iconBg: AppColors.warningOrangeSoft,
+              label: 'Warning Threshold',
+              value: warnText,
+            ),
+          ),
+          Container(
+            width: 1,
+            height: 28,
+            color: AppColors.border,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+          ),
+          Expanded(
+            child: _ThresholdCell(
+              icon: Icons.error_outline_rounded,
+              iconColor: AppColors.emergencyRed,
+              iconBg: AppColors.emergencyRedSoft,
+              label: 'Danger Threshold',
+              value: dangerText,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ThresholdCell extends StatelessWidget {
+  const _ThresholdCell({
+    required this.icon,
+    required this.iconColor,
+    required this.iconBg,
+    required this.label,
+    required this.value,
+  });
+
+  final IconData icon;
+  final Color iconColor;
+  final Color iconBg;
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
     return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Container(
-          width: 28,
-          height: 28,
-          margin: const EdgeInsets.only(top: 2),
+          width: 26,
+          height: 26,
           decoration: BoxDecoration(
-            color: AppColors.surfaceSubtle,
-            borderRadius: BorderRadius.circular(AppTheme.radiusTag),
+            color: iconBg,
+            borderRadius: BorderRadius.circular(8),
           ),
-          alignment: Alignment.center,
-          child: Icon(icon, size: 16, color: AppColors.textSecondary),
+          child: Icon(icon, size: 15, color: iconColor),
         ),
-        const SizedBox(width: 12),
+        const SizedBox(width: 6),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
               Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontSize: 12,
-                      color: AppColors.textMuted,
-                    ),
+                style: const TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
-              const SizedBox(height: 2),
-              Text(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: AppColors.primaryNavy,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
+              const SizedBox(height: 1),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    color: AppColors.primaryNavy,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
               ),
             ],
           ),
@@ -492,62 +757,550 @@ class _CompactMetricCell extends StatelessWidget {
   }
 }
 
-class _CompactInlineStatus extends StatelessWidget {
-  const _CompactInlineStatus({
-    this.icon,
-    required this.text,
-    this.isLoading = false,
-    this.actionLabel,
-    this.onAction,
+class _FloodMonitoringCard extends StatelessWidget {
+  const _FloodMonitoringCard({
+    required this.taluka,
+    required this.floodRiskState,
+    required this.floodRisk,
+    required this.floodRiskError,
+    required this.isOfflineSession,
+    required this.onRetryFlood,
+    this.onTapDetails,
+    this.clock,
   });
 
-  final IconData? icon;
-  final String text;
-  final bool isLoading;
-  final String? actionLabel;
-  final VoidCallback? onAction;
+  final String taluka;
+  final DataLoadState floodRiskState;
+  final CombinedFloodRisk? floodRisk;
+  final String? floodRiskError;
+  final bool isOfflineSession;
+  final VoidCallback onRetryFlood;
+  final VoidCallback? onTapDetails;
+  final DateTime Function()? clock;
+
+  String _conciseError(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return 'Flood risk unavailable';
+    final lower = raw.toLowerCase();
+    if (lower.contains('timed out')) {
+      return 'Flood risk unavailable • Request timed out';
+    }
+    if (lower.contains('reach') || lower.contains('connect')) {
+      return 'Flood risk unavailable • Server unreachable';
+    }
+    return 'Flood risk unavailable';
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        if (isLoading)
-          const SizedBox(
-            width: 16,
-            height: 16,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: AppColors.primaryBlue,
+    if (floodRiskState == DataLoadState.loading && floodRisk == null) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: AppColors.border),
+          boxShadow: const [
+            BoxShadow(
+              color: AppColors.cardShadow,
+              blurRadius: 10,
+              offset: Offset(0, 3),
             ),
-          )
-        else
-          Icon(
-            icon ?? Icons.info_outline_rounded,
-            size: 18,
-            color: AppColors.textMuted,
-          ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            text,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+          ],
+        ),
+        child: const Row(
+          children: [
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: AppColors.primaryBlue,
+              ),
+            ),
+            SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Loading river & flood monitoring...',
+                style: TextStyle(
                   color: AppColors.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
                 ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (floodRisk == null || !floodRisk!.hasAnyData) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: AppColors.surfaceSubtle,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: AppColors.borderStrong),
+        ),
+        child: Row(
+          children: [
+            const FloodRiskShieldBadge(
+              level: FloodRiskLevel.insufficientData,
+              size: 40,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'INSUFFICIENT DATA',
+                    style: TextStyle(
+                      color: AppColors.primaryNavy,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _conciseError(floodRiskError),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: onRetryFlood,
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final risk = floodRisk!;
+    final level = risk.resolvedRiskLevel;
+    final river = risk.riverTelemetry;
+    final now = (clock ?? DateTime.now)();
+    final timestamp = (!risk.isCached && risk.fetchedAt != null)
+        ? risk.fetchedAt
+        : (river?.lastUpdated ?? risk.fetchedAt);
+    final isStale = risk.isCached || isDataStale(timestamp, now: now);
+    final updatedLabel = formatUpdatedLabel(timestamp, now: now);
+
+    final (
+      bgColor,
+      borderColor,
+      accentColor,
+    ) = switch (level) {
+      FloodRiskLevel.low => (
+          AppColors.safeGreenCardBg,
+          AppColors.safeGreenCardBorder,
+          AppColors.safeGreen,
+        ),
+      FloodRiskLevel.moderate => (
+          AppColors.warningYellowSoft,
+          const Color(0xFFFCD34D),
+          AppColors.warningYellow,
+        ),
+      FloodRiskLevel.high => (
+          AppColors.warningOrangeSoft,
+          const Color(0xFFFDBA74),
+          AppColors.warningOrange,
+        ),
+      FloodRiskLevel.critical => (
+          AppColors.emergencyRedSoft,
+          const Color(0xFFFCA5A5),
+          AppColors.emergencyRed,
+        ),
+      FloodRiskLevel.insufficientData => (
+          AppColors.surfaceSubtle,
+          AppColors.borderStrong,
+          AppColors.textSecondary,
+        ),
+    };
+
+    // Never display fake LIVE status!
+    final (liveLabel, liveColor, liveBg) = isOfflineSession
+        ? ('Offline', AppColors.warningOrange, AppColors.warningOrangeSoft)
+        : risk.isCached
+            ? ('Cached', AppColors.warningOrange, AppColors.warningOrangeSoft)
+            : isStale
+                ? ('Stale', AppColors.warningOrange, AppColors.warningOrangeSoft)
+                : risk.hasVerifiedRiverData
+                    ? ('Live', AppColors.safeGreen, Colors.white)
+                    : ('AI Estimate', AppColors.primaryBlue, Colors.white);
+
+    final basinLabel = river != null && river.riverBasin.isNotEmpty
+        ? river.riverBasin
+        : '$taluka Basin';
+
+    return Material(
+      color: bgColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: borderColor, width: 1.2),
+      ),
+      child: InkWell(
+        onTap: onTapDetails,
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          child: Row(
+            children: [
+              FloodRiskShieldBadge(level: level, size: 42),
+              const SizedBox(width: 12),
+              Expanded(
+                flex: 6,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      level.dashboardHeadline,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: accentColor,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      basinLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: AppColors.primaryNavy,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      risk.isAiPredictionOnly
+                          ? 'AI Prediction (Gauge Unavailable)'
+                          : 'Official GloFAS Telemetry',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            fontSize: 10.5,
+                            color: AppColors.textSecondary,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                width: 1,
+                height: 44,
+                margin: const EdgeInsets.symmetric(horizontal: 10),
+                color: borderColor,
+              ),
+              Expanded(
+                flex: 5,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    StatusBadge(
+                      label: liveLabel,
+                      color: liveColor,
+                      backgroundColor: liveBg,
+                      showDot: true,
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            updatedLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: isStale
+                                  ? AppColors.warningOrange
+                                  : AppColors.textSecondary,
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        InkWell(
+                          onTap: onRetryFlood,
+                          borderRadius: BorderRadius.circular(12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: Icon(
+                              Icons.refresh_rounded,
+                              size: 14,
+                              color: accentColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: accentColor,
+              ),
+            ],
           ),
         ),
-        if (actionLabel != null && onAction != null)
-          TextButton(
-            onPressed: onAction,
-            style: TextButton.styleFrom(
-              minimumSize: const Size(0, 32),
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: Text(actionLabel!),
+      ),
+    );
+  }
+}
+
+class _RiverLevelTrendCard extends StatelessWidget {
+  const _RiverLevelTrendCard({
+    required this.taluka,
+    required this.floodRiskState,
+    required this.river,
+    required this.trendWindow,
+    required this.onSelectWindow,
+    required this.onRetry,
+  });
+
+  final String taluka;
+  final DataLoadState floodRiskState;
+  final RiverTelemetry? river;
+  final _TrendWindow trendWindow;
+  final ValueChanged<_TrendWindow> onSelectWindow;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final points = river?.forecast7Days ?? const <RiverForecastDay>[];
+    final windowLabel = switch (trendWindow) {
+      _TrendWindow.sevenDay => '7-Day Flow',
+      _TrendWindow.sixHours => 'Last 6 Hours',
+      _TrendWindow.twentyFourHours => 'Last 24 Hours',
+    };
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+        boxShadow: const [
+          BoxShadow(
+            color: AppColors.cardShadow,
+            blurRadius: 12,
+            offset: Offset(0, 4),
           ),
-      ],
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: AppColors.primaryBlueSoft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(
+                  Icons.bar_chart_rounded,
+                  size: 17,
+                  color: AppColors.primaryBlue,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'River Level Trend',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        color: AppColors.primaryNavy,
+                        fontWeight: FontWeight.w700,
+                      ),
+                ),
+              ),
+              PopupMenuButton<_TrendWindow>(
+                initialValue: trendWindow,
+                onSelected: onSelectWindow,
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: _TrendWindow.sevenDay,
+                    child: Text('7-Day GloFAS Flow'),
+                  ),
+                  PopupMenuItem(
+                    value: _TrendWindow.sixHours,
+                    child: Text('Last 6 Hours'),
+                  ),
+                  PopupMenuItem(
+                    value: _TrendWindow.twentyFourHours,
+                    child: Text('Last 24 Hours'),
+                  ),
+                ],
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        windowLabel,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppColors.textSecondary,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 11.5,
+                            ),
+                      ),
+                      const SizedBox(width: 4),
+                      const Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 16,
+                        color: AppColors.textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (floodRiskState == DataLoadState.loading && river == null)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: AppColors.primaryBlue,
+                  ),
+                ),
+              ),
+            )
+          else if (points.isEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceSubtle,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.show_chart_rounded,
+                    size: 20,
+                    color: AppColors.textMuted,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Historical river discharge trend is currently unavailable for $taluka.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                  if (floodRiskState == DataLoadState.error)
+                    TextButton(
+                      onPressed: onRetry,
+                      child: const Text('Retry'),
+                    ),
+                ],
+              ),
+            )
+          else if (trendWindow != _TrendWindow.sevenDay)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceSubtle,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Sub-daily (${trendWindow == _TrendWindow.sixHours ? '6-hour' : '24-hour'}) river gauge observations are not provided by ECMWF GloFAS (daily resolution only).',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppColors.textSecondary,
+                        ),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    onPressed: () => onSelectWindow(_TrendWindow.sevenDay),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 32),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    child: const Text('View Available 7-Day Trend'),
+                  ),
+                ],
+              ),
+            )
+          else
+            RiverTrendChartCanvas(
+              points: points,
+              warningThresholdM3s: river!.warningThresholdM3s,
+              dangerThresholdM3s: river!.dangerThresholdM3s,
+              showThresholds: river!.hasVerifiedThresholds,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DetailRow extends StatelessWidget {
+  const _DetailRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 128,
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.textMuted,
+                    fontWeight: FontWeight.w500,
+                  ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.primaryNavy,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -6,6 +6,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../models/alert_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/status_badge.dart';
 
 /// Disaster Alerts list for the SAHAAY Citizen App.
@@ -64,6 +65,23 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                OfflineSyncBanner(
+                  networkStatus: provider.networkStatus,
+                  isSyncing: provider.isBackgroundSyncing,
+                  pendingCount: provider.pendingSyncCount,
+                  failedCount: provider.failedSyncCount,
+                  lastSyncAt: provider.alertsSyncedAt ?? provider.lastSyncAt,
+                  isShowingCachedData: provider.isAlertsCached,
+                  onRetrySync: () => provider.loadAlerts(
+                    provider.selectedTaluka,
+                    force: true,
+                  ),
+                ),
+                SyncTimestampChip(
+                  syncedAt: provider.alertsSyncedAt,
+                  isCached: provider.isAlertsCached,
+                  isSyncing: provider.alertsState == DataLoadState.loading,
+                ),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(

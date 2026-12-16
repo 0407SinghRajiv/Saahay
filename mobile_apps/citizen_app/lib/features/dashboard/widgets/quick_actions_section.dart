@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/utils/responsive_utils.dart';
-import '../../../widgets/section_header.dart';
 
-/// Emergency quick actions section preserving the dark navy SOS hero card
-/// above a compact 2x2 grid for Report Incident, Safe Zone, Disaster Map, and Contacts.
+/// Dark navy Emergency Quick Actions section matching the reference card with
+/// atmospheric night backdrop, glowing emergency beacon, prominent red SOS
+/// action button, and 3 white-icon emergency shortcuts.
 class QuickActionsSection extends StatelessWidget {
   const QuickActionsSection({
     super.key,
@@ -41,195 +41,284 @@ class QuickActionsSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final columns = ResponsiveUtils.gridColumns(context, compact: 2, wide: 4);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const SectionHeader(title: 'Emergency Quick Actions'),
-        const SizedBox(height: 12),
-        _SosPrimaryActionCard(
-          description: sosDescription,
-          onOpenSos: onOpenSos,
-        ),
-        const SizedBox(height: 12),
-        GridView(
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            mainAxisExtent: 100,
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x2A0B1C30),
+            blurRadius: 16,
+            offset: Offset(0, 6),
           ),
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: Stack(
           children: [
-            _QuickActionTile(
-              title: 'Report Incident',
-              subtitle: 'Log local hazards',
-              icon: Icons.add_alert_outlined,
-              onTap: onOpenReportIncident,
+            Positioned.fill(
+              child: Image.asset(
+                AppConstants.emergencyBackdropAssetPath,
+                fit: BoxFit.cover,
+                alignment: Alignment.centerRight,
+                cacheWidth: 900,
+                errorBuilder: (_, _, _) => Container(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        AppColors.emergencyNavyTop,
+                        AppColors.emergencyNavyBottom,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
-            _QuickActionTile(
-              title: 'Find Safe Zone',
-              subtitle: 'Elevated shelters',
-              icon: Icons.shield_outlined,
-              onTap: onOpenSafeZones,
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.centerLeft,
+                    end: Alignment.centerRight,
+                    colors: [
+                      AppColors.emergencyNavyBottom.withValues(alpha: 0.90),
+                      AppColors.emergencyNavyTop.withValues(alpha: 0.72),
+                      AppColors.emergencyNavyBottom.withValues(alpha: 0.45),
+                    ],
+                  ),
+                ),
+              ),
             ),
-            _QuickActionTile(
-              title: 'Disaster Map',
-              subtitle: 'District risk map',
-              icon: Icons.map_outlined,
-              onTap: onOpenDisasterMap,
-            ),
-            _QuickActionTile(
-              title: 'Emergency Contacts',
-              subtitle: 'Emergency helplines',
-              icon: Icons.phone_in_talk_outlined,
-              onTap: () => _showEmergencyContacts(context),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 14, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.14),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.2),
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.bolt_rounded,
+                          color: Color(0xFFFACC15),
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Emergency Quick Actions',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 1),
+                            Text(
+                              'Get help or find safety quickly',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.78),
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isVeryNarrow = constraints.maxWidth < 330;
+                      final sosButton = Material(
+                        color: AppColors.emergencyRed,
+                        borderRadius: BorderRadius.circular(14),
+                        elevation: 2,
+                        shadowColor:
+                            AppColors.emergencyRed.withValues(alpha: 0.45),
+                        child: InkWell(
+                          onTap: onOpenSos,
+                          borderRadius: BorderRadius.circular(14),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 12,
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 24,
+                                      height: 24,
+                                      decoration: BoxDecoration(
+                                        color:
+                                            Colors.white.withValues(alpha: 0.2),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: const Icon(
+                                        Icons.call_rounded,
+                                        color: Colors.white,
+                                        size: 14,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    const Text(
+                                      'SOS',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                const Text(
+                                  'Call for Emergency Help',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+
+                      final actionsRow = Row(
+                        children: [
+                          Expanded(
+                            child: _NavyActionItem(
+                              icon: Icons.location_on_rounded,
+                              label: 'Find\nSafe Zones',
+                              onTap: onOpenSafeZones,
+                            ),
+                          ),
+                          const _NavyDivider(),
+                          Expanded(
+                            child: _NavyActionItem(
+                              icon: Icons.phone_rounded,
+                              label: 'Emergency\nContacts',
+                              onTap: () => _showEmergencyContacts(context),
+                            ),
+                          ),
+                          const _NavyDivider(),
+                          Expanded(
+                            child: _NavyActionItem(
+                              icon: Icons.near_me_rounded,
+                              label: 'Disaster\nMap',
+                              onTap: onOpenDisasterMap,
+                            ),
+                          ),
+                        ],
+                      );
+
+                      if (isVeryNarrow) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            sosButton,
+                            const SizedBox(height: 12),
+                            actionsRow,
+                          ],
+                        );
+                      }
+
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Expanded(flex: 5, child: sosButton),
+                          const SizedBox(width: 8),
+                          Expanded(flex: 7, child: actionsRow),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
           ],
         ),
-      ],
+      ),
     );
   }
 }
 
-class _SosPrimaryActionCard extends StatelessWidget {
-  const _SosPrimaryActionCard({
-    required this.description,
-    required this.onOpenSos,
-  });
-
-  final String description;
-  final VoidCallback onOpenSos;
+class _NavyDivider extends StatelessWidget {
+  const _NavyDivider();
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: AppColors.primaryNavy,
-        borderRadius: BorderRadius.circular(AppTheme.radiusCard),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Need Immediate Rescue?',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  description,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Colors.white.withValues(alpha: 0.84),
-                      ),
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: onOpenSos,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.emergencyRed,
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(0, 44),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 10,
-                    ),
-                  ),
-                  icon: const Icon(Icons.sos_rounded, size: 18),
-                  label: const Text('SOS Emergency'),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          Container(
-            width: 52,
-            height: 52,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(AppTheme.radiusInner),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
-            ),
-            child: const Icon(
-              Icons.emergency_share_outlined,
-              color: Colors.white,
-              size: 24,
-            ),
-          ),
-        ],
-      ),
+      width: 1,
+      height: 42,
+      color: Colors.white.withValues(alpha: 0.16),
     );
   }
 }
 
-class _QuickActionTile extends StatelessWidget {
-  const _QuickActionTile({
-    required this.title,
-    required this.subtitle,
+class _NavyActionItem extends StatelessWidget {
+  const _NavyActionItem({
     required this.icon,
+    required this.label,
     required this.onTap,
   });
 
-  final String title;
-  final String subtitle;
   final IconData icon;
+  final String label;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: AppColors.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppTheme.radiusInner),
-        side: const BorderSide(color: AppColors.border),
-      ),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(AppTheme.radiusInner),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Icon(icon, color: AppColors.primaryBlue, size: 20),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          color: AppColors.primaryNavy,
-                          fontSize: 13.5,
-                          height: 1.2,
-                        ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          fontSize: 12,
-                          color: AppColors.textMuted,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                  ),
-                ],
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Colors.white, size: 20),
+            const SizedBox(height: 6),
+            Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                height: 1.2,
+                fontWeight: FontWeight.w500,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

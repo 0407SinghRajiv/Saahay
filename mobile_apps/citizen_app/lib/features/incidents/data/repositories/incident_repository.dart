@@ -9,7 +9,11 @@ import '../../../../models/incident_report_model.dart';
 
 /// Repository contract for citizen incident reporting & history.
 abstract class IncidentRepository {
-  Future<List<IncidentReport>> fetchMyIncidents({required String userId});
+  Future<List<IncidentReport>> fetchMyIncidents({
+    required String userId,
+    int limit = 40,
+    int offset = 0,
+  });
 
   Future<IncidentReport> submitIncident({
     required String userId,
@@ -22,6 +26,7 @@ abstract class IncidentRepository {
     required String location,
     required CapturedEvidencePhoto evidencePhoto,
     String supportingInfo = '',
+    String? clientRequestId,
   });
 
   void Function() subscribeToMyIncidents({
@@ -51,14 +56,22 @@ class SupabaseIncidentRepository implements IncidentRepository {
   SupabaseClient get _client => _overrideClient ?? Supabase.instance.client;
 
   @override
-  Future<List<IncidentReport>> fetchMyIncidents({required String userId}) async {
+  Future<List<IncidentReport>> fetchMyIncidents({
+    required String userId,
+    int limit = 40,
+    int offset = 0,
+  }) async {
     if (userId.trim().isEmpty) return const [];
+
+    final safeLimit = limit.clamp(1, 100);
+    final safeOffset = offset < 0 ? 0 : offset;
 
     final rows = await _client
         .from('incidents')
         .select('*')
         .eq('user_id', userId.trim())
         .order('created_at', ascending: false)
+        .range(safeOffset, safeOffset + safeLimit - 1)
         .timeout(AppConfig.requestTimeout);
 
     final list = (rows as List<dynamic>).whereType<Map<String, dynamic>>().toList();
@@ -70,6 +83,11 @@ class SupabaseIncidentRepository implements IncidentRepository {
       }),
     );
   }
+
+  static final RegExp _uuidRegex = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+    caseSensitive: false,
+  );
 
   @override
   Future<IncidentReport> submitIncident({
@@ -83,6 +101,7 @@ class SupabaseIncidentRepository implements IncidentRepository {
     required String location,
     required CapturedEvidencePhoto evidencePhoto,
     String supportingInfo = '',
+    String? clientRequestId,
   }) async {
     if (userId.trim().isEmpty) {
       throw StateError('Authentication required to submit an incident.');
@@ -95,7 +114,10 @@ class SupabaseIncidentRepository implements IncidentRepository {
       );
     }
 
-    final incidentId = _generateUuidV4();
+    final trimmedReqId = clientRequestId?.trim();
+    final incidentId = (trimmedReqId != null && _uuidRegex.hasMatch(trimmedReqId))
+        ? trimmedReqId
+        : _generateUuidV4();
     final storagePath = '$userId/$incidentId/incident_photo.jpg';
     var uploaded = false;
 
@@ -108,7 +130,7 @@ class SupabaseIncidentRepository implements IncidentRepository {
             fileOptions: FileOptions(
               contentType: evidencePhoto.mimeType,
               cacheControl: '3600',
-              upsert: false,
+              upsert: true,
             ),
           )
           .timeout(AppConfig.telemetryTimeout);
@@ -133,28 +155,52 @@ class SupabaseIncidentRepository implements IncidentRepository {
         'photo_captured_at': capturedIso,
         'submitted_by': submittedBy.trim().isEmpty ? 'Citizen' : submittedBy.trim(),
         'status': 'pending_review',
+        if (trimmedReqId != null && trimmedReqId.isNotEmpty)
+          'client_request_id': trimmedReqId,
       };
 
-      final inserted = await _client
-          .from('incidents')
-          .insert(incidentPayload)
-          .select()
-          .single()
-          .timeout(AppConfig.requestTimeout);
+      Map<String, dynamic> inserted;
+      try {
+        inserted = await _client
+            .from('incidents')
+            .insert(incidentPayload)
+            .select()
+            .single()
+            .timeout(AppConfig.requestTimeout);
+      } on PostgrestException catch (pgErr) {
+        if (pgErr.code == '23505') {
+          // Idempotent retry: fetch existing record instead of duplicating
+          final existing = await _client
+              .from('incidents')
+              .select()
+              .eq('id', incidentId)
+              .maybeSingle()
+              .timeout(AppConfig.requestTimeout);
+          if (existing != null) {
+            final signedUrl = await _createSignedUrl(storagePath);
+            return IncidentReport.fromSupabase(existing, photoSignedUrl: signedUrl);
+          }
+        }
+        rethrow;
+      }
 
-      await _client
-          .from('incident_evidence')
-          .insert(<String, dynamic>{
-            'incident_id': incidentId,
-            'user_id': userId,
-            'storage_path': storagePath,
-            'latitude': evidencePhoto.latitude,
-            'longitude': evidencePhoto.longitude,
-            'location_accuracy_meters': evidencePhoto.accuracyMeters,
-            'captured_at': capturedIso,
-            'is_geo_verified': evidencePhoto.isGeoVerified,
-          })
-          .timeout(AppConfig.requestTimeout);
+      try {
+        await _client
+            .from('incident_evidence')
+            .insert(<String, dynamic>{
+              'incident_id': incidentId,
+              'user_id': userId,
+              'storage_path': storagePath,
+              'latitude': evidencePhoto.latitude,
+              'longitude': evidencePhoto.longitude,
+              'location_accuracy_meters': evidencePhoto.accuracyMeters,
+              'captured_at': capturedIso,
+              'is_geo_verified': evidencePhoto.isGeoVerified,
+            })
+            .timeout(AppConfig.requestTimeout);
+      } on PostgrestException catch (pgErr) {
+        if (pgErr.code != '23505') rethrow;
+      }
 
       final signedUrl = await _createSignedUrl(storagePath);
       return IncidentReport.fromSupabase(inserted, photoSignedUrl: signedUrl);
@@ -204,7 +250,7 @@ class SupabaseIncidentRepository implements IncidentRepository {
       return await _client.storage
           .from(bucketName)
           .createSignedUrl(storagePath, 3600)
-          .timeout(AppConfig.requestTimeout);
+          .timeout(const Duration(seconds: 5));
     } catch (_) {
       return '';
     }

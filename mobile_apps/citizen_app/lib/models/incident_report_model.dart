@@ -62,7 +62,38 @@ class IncidentReport {
         'in_progress' => 'Response In Progress',
         'resolved' => 'Resolved',
         'rejected' => 'Rejected',
+        'pending_sync' => 'Saved Offline • Pending Sync',
+        'syncing' => 'Syncing to Server...',
+        'sync_failed' => 'Sync Failed',
         _ => 'Pending Review',
+      };
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'reference_id': referenceId,
+        'user_id': userId,
+        'category': category,
+        'title': title,
+        'severity': severity,
+        'taluka': taluka,
+        'location': locationNote,
+        'description': description,
+        'supporting_info': supportingInfo,
+        'latitude': latitude,
+        'longitude': longitude,
+        'location_accuracy_meters': locationAccuracyMeters,
+        'is_geo_verified': isGeoVerified,
+        'photo_path': photoPath,
+        'photo_signed_url': photoSignedUrl,
+        if (photoCapturedAt != null)
+          'photo_captured_at': photoCapturedAt!.toIso8601String(),
+        'submitted_by': submittedBy,
+        'status': status,
+        'authority_notes': authorityNotes,
+        'verified_by': verifiedBy,
+        if (verifiedAt != null) 'verified_at': verifiedAt!.toIso8601String(),
+        if (createdAt != null) 'created_at': createdAt!.toIso8601String(),
+        if (updatedAt != null) 'updated_at': updatedAt!.toIso8601String(),
       };
 
   factory IncidentReport.fromSupabase(
@@ -90,7 +121,9 @@ class IncidentReport {
       locationAccuracyMeters: _toDoubleOrNull(raw['location_accuracy_meters']),
       isGeoVerified: raw['is_geo_verified'] == true,
       photoPath: (raw['photo_path'] ?? '').toString(),
-      photoSignedUrl: photoSignedUrl,
+      photoSignedUrl: photoSignedUrl.isNotEmpty
+          ? photoSignedUrl
+          : (raw['photo_signed_url'] ?? '').toString(),
       photoCapturedAt: photoCapturedAt,
       submittedBy: (raw['submitted_by'] ?? '').toString(),
       reportedAtLabel: _formatTimestamp(createdAt),

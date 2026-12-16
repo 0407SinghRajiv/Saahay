@@ -18,7 +18,9 @@ class DisasterAlert {
     this.shelterDestination = '',
     this.helpline = '02352-222233',
     this.triggerSource = '',
+    this.issuingAuthority = 'District EOC',
     this.status = 'broadcasted',
+    this.isCached = false,
   });
 
   final String id;
@@ -34,9 +36,57 @@ class DisasterAlert {
   final String shelterDestination;
   final String helpline;
   final String triggerSource;
+  final String issuingAuthority;
   final String status;
+  final bool isCached;
 
-  factory DisasterAlert.fromJson(Map<String, dynamic> json) {
+  DisasterAlert copyWith({bool? isCached}) {
+    return DisasterAlert(
+      id: id,
+      title: title,
+      description: description,
+      taluka: taluka,
+      basin: basin,
+      severity: severity,
+      issuedAtLabel: issuedAtLabel,
+      guidance: guidance,
+      disasterType: disasterType,
+      issuedAt: issuedAt,
+      shelterDestination: shelterDestination,
+      helpline: helpline,
+      triggerSource: triggerSource,
+      issuingAuthority: issuingAuthority,
+      status: status,
+      isCached: isCached ?? this.isCached,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    final sevStr = switch (severity) {
+      AlertSeverity.critical => 'CRITICAL',
+      AlertSeverity.warning => 'WARNING',
+      AlertSeverity.advisory => 'ADVISORY',
+    };
+    return {
+      'id': id,
+      'title': title,
+      'message': description,
+      'taluka': taluka,
+      'river_basin': basin,
+      'severity': sevStr,
+      if (issuedAt != null) 'broadcast_at': issuedAt!.toIso8601String(),
+      'shelter_destination': shelterDestination,
+      'helpline': helpline,
+      'trigger_source': triggerSource,
+      'issuing_authority': issuingAuthority,
+      'status': status,
+    };
+  }
+
+  factory DisasterAlert.fromJson(
+    Map<String, dynamic> json, {
+    bool isCached = false,
+  }) {
     final talukaName = (json['taluka'] ?? 'Ratnagiri').toString();
     final rawSeverity = (json['severity'] ?? 'WARNING').toString().toUpperCase();
     final severity = switch (rawSeverity) {
@@ -68,6 +118,16 @@ class DisasterAlert {
         ? 'Proceed to $shelter if water rises. Emergency helpline: $helpline'
         : 'Follow official SAHAAY advisories. Emergency helpline: $helpline';
 
+    final triggerSource = (json['trigger_source'] ?? '').toString().trim();
+    final rawAuthority = (json['issuing_authority'] ??
+            json['broadcasted_by'] ??
+            '')
+        .toString()
+        .trim();
+    final issuingAuthority = rawAuthority.isNotEmpty
+        ? rawAuthority
+        : (triggerSource.isNotEmpty ? triggerSource : 'District EOC');
+
     return DisasterAlert(
       id: (json['id'] ?? '').toString(),
       title: title,
@@ -81,8 +141,10 @@ class DisasterAlert {
       issuedAt: parsedTime,
       shelterDestination: shelter,
       helpline: helpline,
-      triggerSource: (json['trigger_source'] ?? '').toString(),
+      triggerSource: triggerSource,
+      issuingAuthority: issuingAuthority,
       status: (json['status'] ?? 'broadcasted').toString(),
+      isCached: isCached,
     );
   }
 

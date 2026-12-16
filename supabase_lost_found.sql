@@ -24,17 +24,27 @@ CREATE TABLE IF NOT EXISTS public.lost_found (
     status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'RESOLVED', 'CLOSED')),
     remarks TEXT,
     taluka TEXT DEFAULT 'Chiplun',
+    client_request_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.lost_found
+    ADD COLUMN IF NOT EXISTS client_request_id TEXT;
+
 -- 2. CREATE INDEXES FOR RAPID SEARCH & FILTERING
 CREATE INDEX IF NOT EXISTS idx_lost_found_user_id ON public.lost_found(user_id);
+CREATE INDEX IF NOT EXISTS idx_lost_found_user_created ON public.lost_found(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lost_found_type ON public.lost_found(type);
 CREATE INDEX IF NOT EXISTS idx_lost_found_category ON public.lost_found(category);
 CREATE INDEX IF NOT EXISTS idx_lost_found_status ON public.lost_found(status);
 CREATE INDEX IF NOT EXISTS idx_lost_found_taluka ON public.lost_found(taluka);
+CREATE INDEX IF NOT EXISTS idx_lost_found_type_status_created ON public.lost_found(type, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lost_found_taluka_created ON public.lost_found(taluka, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lost_found_created_at ON public.lost_found(created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lost_found_user_client_req
+    ON public.lost_found(user_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
 
 -- 3. ENABLE ROW LEVEL SECURITY (RLS)
 ALTER TABLE public.lost_found ENABLE ROW LEVEL SECURITY;

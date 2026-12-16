@@ -1,9 +1,10 @@
 /// Disaster categories for citizen preparedness tips.
 enum SafetyDisasterCategory {
   flood('Flood'),
-  heavyRain('Heavy Rain'),
   landslide('Landslide'),
-  cyclone('Cyclone');
+  cyclone('Cyclone'),
+  heavyRain('Heavy Rain'),
+  heatwave('Heatwave');
 
   const SafetyDisasterCategory(this.label);
   final String label;

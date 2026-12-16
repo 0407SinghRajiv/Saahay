@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:geolocator/geolocator.dart';
 
 /// Current state of GPS location permission and hardware availability.
@@ -54,6 +57,7 @@ class GeolocatorLocationService implements LocationService {
 
   @override
   Future<LocationFetchResult?> getLastKnownPosition() async {
+    if (!kIsWeb && !Platform.isAndroid && !Platform.isIOS) return null;
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) return null;
@@ -82,6 +86,12 @@ class GeolocatorLocationService implements LocationService {
     bool requestPermissionIfNeeded = true,
     bool highAccuracy = false,
   }) async {
+    if (!kIsWeb && !Platform.isAndroid && !Platform.isIOS) {
+      return const LocationFetchResult(
+        status: LocationStateStatus.error,
+        errorMessage: 'GPS hardware is unavailable on this platform.',
+      );
+    }
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {

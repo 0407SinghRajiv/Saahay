@@ -40,6 +40,31 @@ class TalukaOverview {
   final MlFloodPrediction risk;
 }
 
+/// Combined citizen dashboard snapshot returned by `GET /dashboard/{taluka}`.
+class DashboardBundle {
+  const DashboardBundle({
+    required this.taluka,
+    this.weather,
+    this.floodRisk,
+    this.matchingAlerts = const [],
+    this.districtAlerts = const [],
+    this.weatherError,
+    this.floodError,
+    this.alertsError,
+    this.serverTime,
+  });
+
+  final String taluka;
+  final TalukaWeather? weather;
+  final CombinedFloodRisk? floodRisk;
+  final List<DisasterAlert> matchingAlerts;
+  final List<DisasterAlert> districtAlerts;
+  final String? weatherError;
+  final String? floodError;
+  final String? alertsError;
+  final DateTime? serverTime;
+}
+
 /// Exception raised when a SAHAAY backend call fails or times out.
 class SahaayApiException implements Exception {
   const SahaayApiException(
@@ -71,10 +96,14 @@ class SahaayApiService {
   SahaayApiService({
     http.Client? client,
     String? baseUrl,
+    this.maxGetRetries = 1,
+    this.retryBaseDelay = const Duration(milliseconds: 350),
   })  : _customClient = client,
         _baseUrl = _normalizeBaseUrl(baseUrl ?? AppConfig.apiBaseUrl);
 
   final http.Client? _customClient;
+  final int maxGetRetries;
+  final Duration retryBaseDelay;
   String _baseUrl;
   http.Client? _internalClient;
 
@@ -122,14 +151,92 @@ class SahaayApiService {
   Future<dynamic> _getJson(
     String path, {
     Map<String, String>? queryParameters,
+    Duration? timeout,
+    int? retries,
+  }) async {
+    final effectiveTimeout = timeout ?? AppConfig.telemetryTimeout;
+    final effectiveRetries = retries ?? maxGetRetries;
+
+    for (var attempt = 0; attempt <= effectiveRetries; attempt++) {
+      try {
+        final response = await _client
+            .get(
+              _uri(path, queryParameters),
+              headers: const {
+                'Accept': 'application/json',
+                'Accept-Encoding': 'gzip',
+              },
+            )
+            .timeout(effectiveTimeout);
+
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+          return jsonDecode(response.body);
+        }
+
+        final isTransientStatus = response.statusCode == 429 ||
+            response.statusCode == 502 ||
+            response.statusCode == 503 ||
+            response.statusCode == 504;
+        if (isTransientStatus && attempt < effectiveRetries) {
+          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          continue;
+        }
+        throw SahaayApiException(
+          'Service returned status ${response.statusCode}.',
+          statusCode: response.statusCode,
+        );
+      } on TimeoutException {
+        if (attempt < effectiveRetries) {
+          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          continue;
+        }
+        throw const SahaayApiException(
+          'Request timed out. Check connection and retry.',
+          isNetworkError: true,
+        );
+      } on SocketException {
+        if (attempt < effectiveRetries) {
+          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          continue;
+        }
+        throw const SahaayApiException(
+          'Unable to reach SAHAAY server.',
+          isNetworkError: true,
+        );
+      } on http.ClientException {
+        if (attempt < effectiveRetries) {
+          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          continue;
+        }
+        throw const SahaayApiException(
+          'Unable to connect to SAHAAY server.',
+          isNetworkError: true,
+        );
+      } on FormatException {
+        throw const SahaayApiException('Received invalid data from server.');
+      }
+    }
+  }
+
+  Future<dynamic> _postJson(
+    String path,
+    Map<String, dynamic> body, {
+    Map<String, String>? extraHeaders,
+    Duration? timeout,
   }) async {
     try {
       final response = await _client
-          .get(
-            _uri(path, queryParameters),
-            headers: const {'Accept': 'application/json'},
+          .post(
+            _uri(path),
+            headers: {
+              'Accept': 'application/json',
+              'Accept-Encoding': 'gzip',
+              'Content-Type': 'application/json',
+              ...?extraHeaders,
+            },
+            body: jsonEncode(body),
           )
-          .timeout(AppConfig.telemetryTimeout);
+          .timeout(timeout ?? AppConfig.telemetryTimeout);
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SahaayApiException(
@@ -158,46 +265,100 @@ class SahaayApiService {
     }
   }
 
-  Future<dynamic> _postJson(
-    String path,
-    Map<String, dynamic> body,
-  ) async {
+  /// Lightweight health check (`GET /health`) used to detect backend reachability
+  /// or wake up Render without triggering heavy Open-Meteo queries.
+  Future<bool> checkHealth() async {
     try {
-      final response = await _client
-          .post(
-            _uri(path),
-            headers: const {
-              'Accept': 'application/json',
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(AppConfig.telemetryTimeout);
+      final data = await _getJson(
+        '/health',
+        timeout: const Duration(seconds: 8),
+        retries: 0,
+      );
+      return data is Map<String, dynamic> && data['status'] == 'online';
+    } catch (_) {
+      return false;
+    }
+  }
 
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw SahaayApiException(
-          'Service returned status ${response.statusCode}.',
-          statusCode: response.statusCode,
+  /// Fetches weather, GloFAS river telemetry, ML flood prediction, and active
+  /// alerts in ONE compressed HTTP call (`GET /dashboard/{taluka}`).
+  ///
+  /// Returns `null` if the server returns 404 (e.g. legacy backend or mock),
+  /// allowing the caller to fall back gracefully to individual endpoints.
+  Future<DashboardBundle?> fetchDashboardBundle(
+    String taluka, {
+    int alertsLimit = 20,
+  }) async {
+    final encoded = Uri.encodeComponent(taluka);
+    try {
+      final data = await _getJson(
+        '/dashboard/$encoded',
+        queryParameters: {'alerts_limit': alertsLimit.toString()},
+        retries: 0,
+      );
+      if (data is! Map<String, dynamic>) return null;
+
+      final serverTime = DateTime.tryParse(
+        (data['server_time'] ?? '').toString(),
+      );
+      final now = DateTime.now();
+
+      TalukaWeather? weather;
+      final weatherRaw = data['weather'];
+      if (weatherRaw is Map<String, dynamic>) {
+        weather = TalukaWeather.fromJson(
+          weatherRaw,
+          fetchedAt: now,
+          isCached: false,
         );
       }
-      return jsonDecode(response.body);
-    } on TimeoutException {
-      throw const SahaayApiException(
-        'Request timed out. Check connection and retry.',
-        isNetworkError: true,
+
+      RiverTelemetry? river;
+      final riverRaw = data['river_telemetry'];
+      if (riverRaw is Map<String, dynamic>) {
+        river = RiverTelemetry.fromJson(riverRaw);
+      }
+
+      MlFloodPrediction? ml;
+      final predRaw = data['prediction'];
+      if (predRaw is Map<String, dynamic>) {
+        ml = MlFloodPrediction.fromJson(predRaw);
+      }
+
+      CombinedFloodRisk? floodRisk;
+      if (river != null || ml != null) {
+        floodRisk = CombinedFloodRisk(
+          riverTelemetry: river,
+          mlPrediction: ml,
+          fetchedAt: now,
+        );
+      }
+
+      final matchingAlerts = ((data['alerts'] as List<dynamic>?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(DisasterAlert.fromJson)
+          .toList();
+      final districtAlerts =
+          ((data['district_alerts'] as List<dynamic>?) ?? const [])
+              .whereType<Map<String, dynamic>>()
+              .map(DisasterAlert.fromJson)
+              .toList();
+
+      final errorsMap = (data['errors'] as Map<String, dynamic>?) ?? const {};
+
+      return DashboardBundle(
+        taluka: (data['taluka'] ?? taluka).toString(),
+        weather: weather,
+        floodRisk: floodRisk,
+        matchingAlerts: matchingAlerts,
+        districtAlerts: districtAlerts,
+        weatherError: errorsMap['weather_and_ml']?.toString(),
+        floodError: errorsMap['river_telemetry']?.toString(),
+        serverTime: serverTime,
       );
-    } on SocketException {
-      throw const SahaayApiException(
-        'Unable to reach SAHAAY server.',
-        isNetworkError: true,
-      );
-    } on http.ClientException {
-      throw const SahaayApiException(
-        'Unable to connect to SAHAAY server.',
-        isNetworkError: true,
-      );
-    } on FormatException {
-      throw const SahaayApiException('Received invalid data from server.');
+    } on SahaayApiException catch (err) {
+      if (err.statusCode == 404) return null;
+      rethrow;
     }
   }
 
@@ -226,7 +387,8 @@ class SahaayApiService {
     final uri = Uri.https('api.open-meteo.com', '/v1/forecast', {
       'latitude': coord.lat.toString(),
       'longitude': coord.long.toString(),
-      'current': 'precipitation,relative_humidity_2m,temperature_2m,wind_speed_10m',
+      'current':
+          'precipitation,relative_humidity_2m,temperature_2m,apparent_temperature,wind_speed_10m',
       'hourly': 'precipitation,relative_humidity_2m,temperature_2m',
       'daily':
           'precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration',
@@ -320,6 +482,8 @@ class SahaayApiService {
           'rainfall_24h': (todayRain * 10).roundToDouble() / 10,
           'humidity': _asDouble(current['relative_humidity_2m'], 80.0),
           'temperature': _asDouble(current['temperature_2m'], 28.0),
+          if (current['apparent_temperature'] != null)
+            'feels_like': _asDouble(current['apparent_temperature'], 28.0),
           'wind_speed': _asDouble(current['wind_speed_10m'], 12.0),
           'time': currentTime,
         },
@@ -446,11 +610,23 @@ class SahaayApiService {
   }
 
   /// Fetches verified broadcasted disaster alerts from `GET /alerts/active`.
-  Future<List<DisasterAlert>> fetchActiveAlerts({String? taluka}) async {
-    final query = (taluka != null && taluka.trim().isNotEmpty)
-        ? {'taluka': taluka.trim()}
-        : null;
-    final data = await _getJson('/alerts/active', queryParameters: query);
+  Future<List<DisasterAlert>> fetchActiveAlerts({
+    String? taluka,
+    int? limit,
+    int offset = 0,
+  }) async {
+    final query = <String, String>{};
+    if (taluka != null && taluka.trim().isNotEmpty) {
+      query['taluka'] = taluka.trim();
+    }
+    if (limit != null) {
+      query['limit'] = limit.toString();
+      query['offset'] = offset.toString();
+    }
+    final data = await _getJson(
+      '/alerts/active',
+      queryParameters: query.isEmpty ? null : query,
+    );
     if (data is! List<dynamic>) {
       throw const SahaayApiException('Unexpected alerts response format.');
     }
@@ -533,11 +709,23 @@ class SahaayApiService {
   }
 
   /// Fetches active safe relief shelters from `GET /shelters`.
-  Future<List<SafeZone>> fetchShelters({String? taluka}) async {
-    final query = (taluka != null && taluka.trim().isNotEmpty)
-        ? {'taluka': taluka.trim()}
-        : null;
-    final data = await _getJson('/shelters', queryParameters: query);
+  Future<List<SafeZone>> fetchShelters({
+    String? taluka,
+    int? limit,
+    int offset = 0,
+  }) async {
+    final query = <String, String>{};
+    if (taluka != null && taluka.trim().isNotEmpty) {
+      query['taluka'] = taluka.trim();
+    }
+    if (limit != null) {
+      query['limit'] = limit.toString();
+      query['offset'] = offset.toString();
+    }
+    final data = await _getJson(
+      '/shelters',
+      queryParameters: query.isEmpty ? null : query,
+    );
     if (data is! List<dynamic>) {
       throw const SahaayApiException('Unexpected shelters response format.');
     }
@@ -568,7 +756,8 @@ class SahaayApiService {
     }).toList();
   }
 
-  /// Submits an emergency SOS distress beacon to `POST /sos`.
+  /// Submits an emergency SOS distress beacon to `POST /sos` with optional
+  /// [clientRequestId] for backend idempotency deduplication.
   Future<Map<String, dynamic>> submitSos({
     required String taluka,
     required double lat,
@@ -579,20 +768,31 @@ class SahaayApiService {
     required String contactPhone,
     required String addressDescription,
     String specialNeeds = 'None',
+    String? clientRequestId,
   }) async {
-    final data = await _postJson('/sos', {
-      'talukaId': taluka.toLowerCase(),
-      'taluka': taluka,
-      'lat': lat,
-      'long': long,
-      'victim_count': victimCount,
-      'water_level': waterLevel,
-      'special_needs': specialNeeds,
-      'contact_name': contactName,
-      'contact_phone': contactPhone,
-      'address_description': addressDescription,
-      'priority': 'CRITICAL',
-    });
+    final headers = <String, String>{};
+    if (clientRequestId != null && clientRequestId.trim().isNotEmpty) {
+      headers['X-Idempotency-Key'] = clientRequestId.trim();
+    }
+    final data = await _postJson(
+      '/sos',
+      {
+        'talukaId': taluka.toLowerCase(),
+        'taluka': taluka,
+        'lat': lat,
+        'long': long,
+        'victim_count': victimCount,
+        'water_level': waterLevel,
+        'special_needs': specialNeeds,
+        'contact_name': contactName,
+        'contact_phone': contactPhone,
+        'address_description': addressDescription,
+        'priority': 'CRITICAL',
+        if (clientRequestId != null && clientRequestId.trim().isNotEmpty)
+          'client_request_id': clientRequestId.trim(),
+      },
+      extraHeaders: headers.isEmpty ? null : headers,
+    );
     if (data is Map<String, dynamic>) return data;
     return {'success': true};
   }

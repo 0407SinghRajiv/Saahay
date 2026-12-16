@@ -1,8 +1,16 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/camera/camera_capture_service.dart';
 import '../core/constants/app_constants.dart';
+import '../core/offline/connectivity_service.dart';
+import '../core/offline/offline_database_service.dart';
+import '../core/offline/offline_sync_engine.dart';
+import '../core/offline/sync_queue_models.dart';
 import '../core/utils/geo_utils.dart';
 import '../features/authentication/data/models/citizen_user_model.dart';
 import '../features/incidents/data/repositories/incident_repository.dart';
@@ -23,9 +31,11 @@ import '../services/safety_tips_service.dart';
 
 enum DataLoadState { idle, loading, loaded, error }
 
-/// Holds Citizen App feature state, GPS/location resolution, independent
-/// weather/flood/alert feeds, Supabase shelters/incidents/lost&found sync,
-/// and authenticated user profile state.
+enum SosDeliveryStatus { idle, sending, queuedOffline, sent, failed }
+
+/// Holds Citizen App feature state, GPS/location resolution, offline-first
+/// SQLite cache hydration, priority SOS/incident sync queue, weather/flood/alert
+/// feeds, Supabase shelters/incidents/lost&found sync, and user profile state.
 class CitizenAppProvider extends ChangeNotifier {
   CitizenAppProvider({
     SahaayApiService? apiService,
@@ -36,6 +46,8 @@ class CitizenAppProvider extends ChangeNotifier {
     IncidentRepository? incidentRepository,
     LostFoundRepository? lostFoundRepository,
     CameraCaptureService? cameraService,
+    ConnectivityService? connectivityService,
+    OfflineSyncEngine? syncEngine,
     bool initialLoggedIn = false,
     this.enableAutoInit = true,
   })  : _apiService = apiService ?? SahaayApiService(),
@@ -47,7 +59,29 @@ class CitizenAppProvider extends ChangeNotifier {
         _customLostFoundRepository = lostFoundRepository,
         _customCameraService = cameraService,
         _isLoggedIn = initialLoggedIn {
+    _connectivity = connectivityService ??
+        ConnectivityService(
+          reachabilityProbe: _apiService.checkHealth,
+        );
+    _syncEngine = syncEngine ??
+        OfflineSyncEngine(
+          database: _cacheService.database,
+          connectivity: _connectivity,
+        );
+    _wireSyncHandlers();
+    _connectivity.addListener(_onConnectivityOrSyncChanged);
+    _syncEngine.addListener(_onConnectivityOrSyncChanged);
     _initDefaults();
+  }
+
+  void _wireSyncHandlers() {
+    _syncEngine.onSyncSos = _executeQueuedSos;
+    _syncEngine.onSyncIncident = _executeQueuedIncident;
+    _syncEngine.onSyncLostFound = _executeQueuedLostFound;
+  }
+
+  void _onConnectivityOrSyncChanged() {
+    notifyListeners();
   }
 
   void _initDefaults() {
@@ -77,6 +111,9 @@ class CitizenAppProvider extends ChangeNotifier {
   final LostFoundRepository? _customLostFoundRepository;
   final CameraCaptureService? _customCameraService;
   final bool enableAutoInit;
+
+  late final ConnectivityService _connectivity;
+  late final OfflineSyncEngine _syncEngine;
 
   SafeZoneRepository? _lazySafeZoneRepo;
   IncidentRepository? _lazyIncidentRepo;
@@ -135,9 +172,10 @@ class CitizenAppProvider extends ChangeNotifier {
   void Function()? _incidentsUnsub;
   void Function()? _lostFoundUnsub;
 
-  // Dashboard initialization & single-flight guards
+  // Dashboard initialization, single-flight & cooldown guards
   bool _dashboardInitialized = false;
   bool _hasAttemptedLocation = false;
+  bool _isBackgroundSyncing = false;
   String? _activeLoadTaluka;
   Future<void>? _inFlightWeather;
   Future<void>? _inFlightFlood;
@@ -146,6 +184,21 @@ class CitizenAppProvider extends ChangeNotifier {
   Future<void>? _inFlightShelters;
   Future<void>? _inFlightIncidents;
   Future<void>? _inFlightLostFound;
+  Future<void>? _inFlightDashboardBundle;
+
+  static const Duration _softRefreshCooldown = Duration(seconds: 15);
+  DateTime? _lastSyncAt;
+  DateTime? _alertsSyncedAt;
+  DateTime? _sheltersSyncedAt;
+  DateTime? _incidentsSyncedAt;
+  DateTime? _lostFoundSyncedAt;
+  DateTime? _mapOverviewSyncedAt;
+
+  bool _isAlertsCached = false;
+  bool _isSheltersCached = false;
+  bool _isIncidentsCached = false;
+  bool _isLostFoundCached = false;
+  bool _isMapOverviewCached = false;
 
   // Location state
   LocationStateStatus _locationStatus = LocationStateStatus.initial;
@@ -191,7 +244,41 @@ class CitizenAppProvider extends ChangeNotifier {
   // Safety tips selection
   SafetyDisasterCategory _selectedSafetyCategory = SafetyDisasterCategory.flood;
 
+  // SOS delivery state
+  SosDeliveryStatus _sosDeliveryStatus = SosDeliveryStatus.idle;
+  String? _lastSosId;
+  String? _lastSosError;
+  DateTime? _lastSosTimestamp;
+  String? _lastSosLocationSummary;
+
   // Getters
+  ConnectivityService get connectivity => _connectivity;
+  OfflineSyncEngine get syncEngine => _syncEngine;
+  NetworkStatus get networkStatus => _connectivity.status;
+  bool get isOffline => _connectivity.isOffline;
+  bool get isReconnecting => _connectivity.isReconnecting;
+  bool get isBackgroundSyncing => _isBackgroundSyncing || _syncEngine.isSyncing;
+  DateTime? get lastSyncAt => _lastSyncAt ?? _syncEngine.lastSuccessfulSyncAt;
+  DateTime? get alertsSyncedAt => _alertsSyncedAt;
+  DateTime? get sheltersSyncedAt => _sheltersSyncedAt;
+  DateTime? get incidentsSyncedAt => _incidentsSyncedAt;
+  DateTime? get lostFoundSyncedAt => _lostFoundSyncedAt;
+  DateTime? get mapOverviewSyncedAt => _mapOverviewSyncedAt;
+  bool get isAlertsCached => _isAlertsCached;
+  bool get isSheltersCached => _isSheltersCached;
+  bool get isIncidentsCached => _isIncidentsCached;
+  bool get isLostFoundCached => _isLostFoundCached;
+  bool get isMapOverviewCached => _isMapOverviewCached;
+
+  int get pendingSyncCount => _syncEngine.pendingCount;
+  int get failedSyncCount => _syncEngine.failedCount;
+  List<QueuedSyncOperation> get pendingSosOps =>
+      _syncEngine.pendingForType(QueuedOperationType.sos);
+  List<QueuedSyncOperation> get pendingIncidentOps =>
+      _syncEngine.pendingForType(QueuedOperationType.incident);
+  List<QueuedSyncOperation> get pendingLostFoundOps =>
+      _syncEngine.pendingForType(QueuedOperationType.lostFound);
+
   int get currentTabIndex => _currentTabIndex;
   bool get isLoggedIn => _isLoggedIn;
   String get selectedTaluka => _selectedTaluka;
@@ -255,6 +342,11 @@ class CitizenAppProvider extends ChangeNotifier {
   String? get mapOverviewError => _mapOverviewError;
 
   SafetyDisasterCategory get selectedSafetyCategory => _selectedSafetyCategory;
+  SosDeliveryStatus get sosDeliveryStatus => _sosDeliveryStatus;
+  String? get lastSosId => _lastSosId;
+  String? get lastSosError => _lastSosError;
+  DateTime? get lastSosTimestamp => _lastSosTimestamp;
+  String? get lastSosLocationSummary => _lastSosLocationSummary;
   List<SafetyTipItem> get safetyDoTips => _safetyTipsService.getTips(
         category: _selectedSafetyCategory,
         isDo: true,
@@ -280,10 +372,16 @@ class CitizenAppProvider extends ChangeNotifier {
   }
 
   /// Syncs authenticated [CitizenUser] from [AuthProvider] into Citizen App state.
+  /// Purges user-scoped SQLite caches and pending queue items cleanly on logout.
   void syncAuthenticatedUser(CitizenUser? user) {
     if (user == null) {
-      if (_isLoggedIn || _syncedUserId != null) {
+      final prevUserId = _syncedUserId;
+      if (_isLoggedIn || prevUserId != null) {
         _clearSubscriptions();
+        if (prevUserId != null && prevUserId.isNotEmpty) {
+          unawaited(_cacheService.clearUserCache(prevUserId));
+        }
+        unawaited(_syncEngine.bindUser(null));
         _isLoggedIn = false;
         _syncedUserId = null;
         _authenticatedUser = null;
@@ -298,6 +396,11 @@ class CitizenAppProvider extends ChangeNotifier {
         _sheltersState = DataLoadState.idle;
         _incidentsState = DataLoadState.idle;
         _lostFoundState = DataLoadState.idle;
+        _incidentsSyncedAt = null;
+        _isIncidentsCached = false;
+        _sosDeliveryStatus = SosDeliveryStatus.idle;
+        _lastSosId = null;
+        _lastSosError = null;
         _seenAlertIds.clear();
         _profile = const CitizenProfile(
           id: '',
@@ -335,81 +438,94 @@ class CitizenAppProvider extends ChangeNotifier {
     if (userChanged) {
       _incidents = const [];
       _incidentsState = DataLoadState.idle;
+      _incidentsSyncedAt = null;
+      _isIncidentsCached = false;
+      unawaited(_syncEngine.bindUser(user.id));
     }
+    unawaited(_cacheService.saveProfile(user));
     notifyListeners();
   }
 
-  /// One-time initialization of location and live dashboard data.
-  /// Safe to invoke from `initState` / post-frame callback without duplicate calls.
+  /// One-time initialization of location, immediate local cache hydration,
+  /// and background sync.
   Future<void> initializeDashboard() async {
     if (!enableAutoInit || _dashboardInitialized) return;
     _dashboardInitialized = true;
+    _isBackgroundSyncing = true;
+    notifyListeners();
 
-    final customServerUrl = await _cacheService.loadCustomApiUrl();
-    if (customServerUrl != null && customServerUrl.isNotEmpty) {
-      _apiService.setBaseUrl(customServerUrl);
-    }
+    try {
+      unawaited(_connectivity.start());
+      unawaited(_cacheService.pruneExpired());
+      if (_syncedUserId != null && _syncedUserId!.isNotEmpty) {
+        await _syncEngine.bindUser(_syncedUserId);
+      }
 
-    final saved = await _cacheService.loadSelectedLocation();
-    var restoredAnyLocation = false;
-    if (saved.taluka != null && saved.taluka!.isNotEmpty) {
-      _selectedTaluka = saved.taluka!;
-      _profile = _profile.copyWith(taluka: _selectedTaluka);
-      restoredAnyLocation = true;
-    }
-    if (saved.locationLabel != null && saved.locationLabel!.isNotEmpty) {
-      _locationLabel = saved.locationLabel;
-      restoredAnyLocation = true;
-    }
-    if (saved.lat != null && saved.long != null) {
-      _currentLat = saved.lat;
-      _currentLong = saved.long;
-      _recomputeShelterDistances();
-      restoredAnyLocation = true;
-    }
+      final customServerUrl = await _cacheService.loadCustomApiUrl();
+      if (customServerUrl != null && customServerUrl.isNotEmpty) {
+        _apiService.setBaseUrl(customServerUrl);
+      }
 
-    // Grab cached OS GPS coordinates in <20ms if not already present so the
-    // dashboard & shelter distances render instantaneously without waiting for GPS lock.
-    if (_currentLat == null || _currentLong == null) {
-      final quickFix = await _locationService.getLastKnownPosition();
-      if (quickFix != null && quickFix.hasCoordinates) {
-        _currentLat = quickFix.latitude;
-        _currentLong = quickFix.longitude;
-        _locationStatus = LocationStateStatus.granted;
-        final nearest = GeoUtils.findNearestTaluka(
-          quickFix.latitude!,
-          quickFix.longitude!,
-        );
-        if (_locationLabel == null || _locationLabel!.isEmpty) {
-          _selectedTaluka = nearest.taluka.name;
-          _locationLabel = '${nearest.taluka.name}, Maharashtra';
-        }
+      _lastSyncAt = await _cacheService.loadLastGlobalSync();
+
+      final saved = await _cacheService.loadSelectedLocation();
+      var restoredAnyLocation = false;
+      if (saved.taluka != null && saved.taluka!.isNotEmpty) {
+        _selectedTaluka = saved.taluka!;
+        _profile = _profile.copyWith(taluka: _selectedTaluka);
+        restoredAnyLocation = true;
+      }
+      if (saved.locationLabel != null && saved.locationLabel!.isNotEmpty) {
+        _locationLabel = saved.locationLabel;
+        restoredAnyLocation = true;
+      }
+      if (saved.lat != null && saved.long != null) {
+        _currentLat = saved.lat;
+        _currentLong = saved.long;
         _recomputeShelterDistances();
         restoredAnyLocation = true;
       }
-    }
 
-    if (restoredAnyLocation) {
+      if (_currentLat == null || _currentLong == null) {
+        final quickFix = await _locationService.getLastKnownPosition();
+        if (quickFix != null && quickFix.hasCoordinates) {
+          _currentLat = quickFix.latitude;
+          _currentLong = quickFix.longitude;
+          _locationStatus = LocationStateStatus.granted;
+          final nearest = GeoUtils.findNearestTaluka(
+            quickFix.latitude!,
+            quickFix.longitude!,
+          );
+          if (_locationLabel == null || _locationLabel!.isEmpty) {
+            _selectedTaluka = nearest.taluka.name;
+            _locationLabel = '${nearest.taluka.name}, Maharashtra';
+          }
+          _recomputeShelterDistances();
+          restoredAnyLocation = true;
+        }
+      }
+
+      // Hydrate all locally cached screens immediately before hitting the network.
+      await _hydrateAllCaches(_selectedTaluka);
+
+      await Future.wait([
+        refreshLocation(
+          requestPermissionIfNeeded: true,
+          onlyIfFirstTime: true,
+          silentIfKnown: restoredAnyLocation,
+        ),
+        loadDashboardFeedsForTaluka(_selectedTaluka),
+        loadShelters(),
+        loadIncidents(),
+        _syncEngine.syncPendingOperations(),
+      ]);
+    } finally {
+      _isBackgroundSyncing = false;
       notifyListeners();
     }
-
-    await _hydrateCachedData(_selectedTaluka);
-
-    // Load telemetry, alerts, shelters, and capture real GPS concurrently in background.
-    await Future.wait([
-      refreshLocation(
-        requestPermissionIfNeeded: true,
-        onlyIfFirstTime: true,
-        silentIfKnown: restoredAnyLocation,
-      ),
-      loadDashboardFeedsForTaluka(_selectedTaluka),
-      loadShelters(),
-      loadIncidents(),
-    ]);
   }
 
-  /// Updates the SAHAAY backend server URL (helpful for physical Android testing on LAN)
-  /// and retries all dashboard feeds immediately.
+  /// Updates the SAHAAY backend server URL and retries all dashboard feeds.
   Future<void> updateServerUrl(String? url) async {
     await _cacheService.saveCustomApiUrl(url);
     _apiService.setBaseUrl(url);
@@ -417,9 +533,52 @@ class CitizenAppProvider extends ChangeNotifier {
     await refreshAllDashboardData();
   }
 
+  Future<void> _hydrateAllCaches(String taluka) async {
+    await _hydrateCachedData(taluka);
+
+    final cachedShelters = await _cacheService.loadSafeZones();
+    if (cachedShelters != null && _safeZones.isEmpty) {
+      _safeZones = cachedShelters.items;
+      _recomputeShelterDistances();
+      _sheltersState = DataLoadState.loaded;
+      _sheltersSyncedAt = cachedShelters.syncedAt;
+      _isSheltersCached = true;
+    }
+
+    final userId = _syncedUserId;
+    if (userId != null && userId.isNotEmpty) {
+      final cachedIncidents = await _cacheService.loadIncidents(userId);
+      if (cachedIncidents != null && _incidents.isEmpty) {
+        _incidents = cachedIncidents.items;
+        _incidentsState = DataLoadState.loaded;
+        _incidentsSyncedAt = cachedIncidents.syncedAt;
+        _isIncidentsCached = true;
+      }
+    }
+
+    final cachedLf = await _cacheService.loadLostFound();
+    if (cachedLf != null && _lostFoundEntries.isEmpty) {
+      _lostFoundEntries = cachedLf.items;
+      _lostFoundState = DataLoadState.loaded;
+      _lostFoundSyncedAt = cachedLf.syncedAt;
+      _isLostFoundCached = true;
+    }
+
+    final cachedOverview = await _cacheService.loadMapOverview();
+    if (cachedOverview != null && _talukaOverviews.isEmpty) {
+      _talukaOverviews = cachedOverview.overviews;
+      _mapOverviewState = DataLoadState.loaded;
+      _mapOverviewSyncedAt = cachedOverview.syncedAt;
+      _isMapOverviewCached = true;
+    }
+
+    notifyListeners();
+  }
+
   Future<void> _hydrateCachedData(String taluka) async {
     final cachedWeather = await _cacheService.loadWeather(taluka);
     final cachedFlood = await _cacheService.loadFloodRisk(taluka);
+    final cachedAlerts = await _cacheService.loadAlerts(taluka);
     var updated = false;
 
     if (cachedWeather != null && _weather == null) {
@@ -432,7 +591,22 @@ class CitizenAppProvider extends ChangeNotifier {
       _floodRiskState = DataLoadState.loaded;
       updated = true;
     }
+    if (cachedAlerts != null && _alerts.isEmpty && _districtAlerts.isEmpty) {
+      _alerts = cachedAlerts.matching;
+      _districtAlerts = cachedAlerts.district;
+      _alertsState = DataLoadState.loaded;
+      _alertsSyncedAt = cachedAlerts.syncedAt;
+      _isAlertsCached = true;
+      updated = true;
+    }
     if (updated) notifyListeners();
+  }
+
+  void _recordGlobalSync() {
+    final now = DateTime.now();
+    _lastSyncAt = now;
+    _connectivity.reportNetworkSuccess();
+    unawaited(_cacheService.saveLastGlobalSync(now));
   }
 
   /// Resolves real GPS coordinates once permission is granted and reverse-geocodes
@@ -529,30 +703,169 @@ class CitizenAppProvider extends ChangeNotifier {
       _alerts = const [];
       _districtAlerts = const [];
       _alertsError = null;
+      _isAlertsCached = false;
       await _hydrateCachedData(normalized);
       await loadDashboardFeedsForTaluka(normalized, force: true);
     }
   }
 
-  /// Refreshes weather, flood risk, and active alerts independently.
+  /// Refreshes weather, flood risk, and active alerts using the single combined
+  /// FastAPI `/dashboard/{taluka}` endpoint when available (saving 3 round-trips
+  /// on 2G/3G), with automatic transparent fallback to individual endpoints.
   Future<void> loadDashboardFeedsForTaluka(
     String taluka, {
     bool force = false,
   }) async {
-    await Future.wait([
-      loadWeather(taluka, force: force),
-      loadFloodRisk(taluka, force: force),
-      loadAlerts(taluka, force: force),
-    ]);
+    if (!force && _inFlightDashboardBundle != null && _activeLoadTaluka == taluka) {
+      return _inFlightDashboardBundle!;
+    }
+    _activeLoadTaluka = taluka;
+
+    final future = () async {
+      if (_weather == null ||
+          _weather!.taluka.toLowerCase() != taluka.toLowerCase()) {
+        _weatherState = DataLoadState.loading;
+      }
+      if (_floodRisk == null) {
+        _floodRiskState = DataLoadState.loading;
+      }
+      if (_alertsState == DataLoadState.idle && _alerts.isEmpty) {
+        _alertsState = DataLoadState.loading;
+      }
+      _weatherError = null;
+      _floodRiskError = null;
+      _alertsError = null;
+      notifyListeners();
+
+      try {
+        final bundle = await _apiService.fetchDashboardBundle(taluka);
+        if (bundle == null) {
+          // Legacy backend or mock without `/dashboard/{taluka}`: fall back cleanly.
+          await Future.wait([
+            loadWeather(taluka, force: force),
+            loadFloodRisk(taluka, force: force),
+            loadAlerts(taluka, force: force),
+          ]);
+          return;
+        }
+
+        if (bundle.weather != null) {
+          _weather = bundle.weather;
+          _weatherState = DataLoadState.loaded;
+          _weatherError = null;
+          await _cacheService.saveWeather(taluka, bundle.weather!);
+        } else {
+          _weatherError = bundle.weatherError ?? 'Weather unavailable.';
+          if (_weather != null &&
+              _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
+            _weather = _weather!.copyWith(isCached: true);
+            _weatherState = DataLoadState.loaded;
+          } else {
+            _weatherState = DataLoadState.error;
+          }
+        }
+
+        if (bundle.floodRisk != null && bundle.floodRisk!.hasAnyData) {
+          _floodRisk = bundle.floodRisk;
+          _floodRiskState = DataLoadState.loaded;
+          _floodRiskError = null;
+          await _cacheService.saveFloodRisk(taluka, bundle.floodRisk!);
+        } else {
+          _floodRiskError = bundle.floodError ?? 'Flood-risk telemetry unavailable.';
+          if (_floodRisk != null) {
+            _floodRisk = _floodRisk!.copyWith(isCached: true);
+            _floodRiskState = DataLoadState.loaded;
+          } else {
+            _floodRiskState = DataLoadState.error;
+          }
+        }
+
+        _alerts = bundle.matchingAlerts;
+        _districtAlerts = bundle.districtAlerts;
+        _alertsState = DataLoadState.loaded;
+        _alertsError = null;
+        _alertsSyncedAt = DateTime.now();
+        _isAlertsCached = false;
+        await _cacheService.saveAlerts(
+          taluka: taluka,
+          matchingAlerts: _alerts,
+          districtAlerts: _districtAlerts,
+        );
+
+        _recordGlobalSync();
+      } on SahaayApiException catch (err) {
+        if (err.isNetworkError) {
+          _connectivity.reportNetworkFailure();
+        }
+        _applyDashboardFeedsFailure(taluka, err.message);
+      } catch (err) {
+        _applyDashboardFeedsFailure(taluka, err.toString());
+      } finally {
+        _inFlightDashboardBundle = null;
+        notifyListeners();
+      }
+    }();
+
+    _inFlightDashboardBundle = future;
+    return future;
+  }
+
+  void _applyDashboardFeedsFailure(String taluka, String message) {
+    _weatherError = message;
+    if (_weather != null &&
+        _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
+      _weather = _weather!.copyWith(isCached: true);
+      _weatherState = DataLoadState.loaded;
+    } else {
+      _weatherState = DataLoadState.error;
+    }
+
+    _floodRiskError = message;
+    if (_floodRisk != null) {
+      _floodRisk = _floodRisk!.copyWith(isCached: true);
+      _floodRiskState = DataLoadState.loaded;
+    } else {
+      _floodRiskState = DataLoadState.error;
+    }
+
+    _alertsError = message;
+    if (_alerts.isNotEmpty || _districtAlerts.isNotEmpty) {
+      _alerts = _alerts.map((a) => a.copyWith(isCached: true)).toList();
+      _districtAlerts =
+          _districtAlerts.map((a) => a.copyWith(isCached: true)).toList();
+      _isAlertsCached = true;
+      _alertsState = DataLoadState.loaded;
+    } else {
+      _alertsState = DataLoadState.error;
+    }
   }
 
   Future<void> refreshAllDashboardData() async {
-    await Future.wait([
-      loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
-      loadShelters(force: true),
-      loadIncidents(force: true),
-    ]);
+    _isBackgroundSyncing = true;
+    notifyListeners();
+    try {
+      await Future.wait([
+        loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
+        loadShelters(force: true),
+        loadIncidents(force: true),
+        _syncEngine.syncPendingOperations(ignoreBackoff: true),
+      ]);
+    } finally {
+      _isBackgroundSyncing = false;
+      notifyListeners();
+    }
   }
+
+  Future<void> syncPendingNow() async {
+    await _connectivity.probeBackendReachability(force: true);
+    await _syncEngine.syncPendingOperations(ignoreBackoff: true);
+  }
+
+  Future<void> retryQueuedOperation(String requestId) =>
+      _syncEngine.retryOperation(requestId);
+
+  Future<void> removeQueuedOperation(String requestId) =>
+      _syncEngine.removeOperation(requestId);
 
   Future<void> loadWeather(String taluka, {bool force = false}) async {
     if (!force && _inFlightWeather != null && _activeLoadTaluka == taluka) {
@@ -574,7 +887,11 @@ class CitizenAppProvider extends ChangeNotifier {
         _weatherState = DataLoadState.loaded;
         _weatherError = null;
         await _cacheService.saveWeather(taluka, fresh);
+        _recordGlobalSync();
       } catch (err) {
+        if (err is SahaayApiException && err.isNetworkError) {
+          _connectivity.reportNetworkFailure();
+        }
         _weatherError = err.toString();
         if (_weather != null &&
             _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
@@ -610,6 +927,7 @@ class CitizenAppProvider extends ChangeNotifier {
       RiverTelemetry? river;
       MlFloodPrediction? ml;
       String? lastError;
+      var hadNetworkError = false;
 
       void publishPartialIfAny() {
         if (river == null && ml == null) return;
@@ -634,6 +952,7 @@ class CitizenAppProvider extends ChangeNotifier {
             );
             publishPartialIfAny();
           } catch (err) {
+            if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
             lastError = err.toString();
           }
         }(),
@@ -642,6 +961,7 @@ class CitizenAppProvider extends ChangeNotifier {
             ml = await _apiService.predictRisk(taluka);
             publishPartialIfAny();
           } catch (err) {
+            if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
             lastError ??= err.toString();
           }
         }(),
@@ -657,7 +977,11 @@ class CitizenAppProvider extends ChangeNotifier {
         _floodRiskState = DataLoadState.loaded;
         _floodRiskError = null;
         await _cacheService.saveFloodRisk(taluka, combined);
+        _recordGlobalSync();
       } else {
+        if (hadNetworkError) {
+          _connectivity.reportNetworkFailure();
+        }
         _floodRiskError = lastError ?? 'Flood-risk telemetry unavailable.';
         if (_floodRisk != null) {
           _floodRisk = _floodRisk!.copyWith(isCached: true);
@@ -679,16 +1003,22 @@ class CitizenAppProvider extends ChangeNotifier {
     if (!force && _inFlightAlerts != null) {
       return _inFlightAlerts!;
     }
+    if (!force &&
+        _alertsSyncedAt != null &&
+        DateTime.now().difference(_alertsSyncedAt!) < _softRefreshCooldown &&
+        _alertsState == DataLoadState.loaded) {
+      return;
+    }
 
     final future = () async {
-      if (_alertsState == DataLoadState.idle) {
+      if (_alertsState == DataLoadState.idle && _alerts.isEmpty) {
         _alertsState = DataLoadState.loading;
       }
       _alertsError = null;
       notifyListeners();
 
       try {
-        final allActive = await _apiService.fetchActiveAlerts();
+        final allActive = await _apiService.fetchActiveAlerts(limit: 50);
         final tLow = taluka.trim().toLowerCase();
         final matching = allActive.where((a) {
           final alertTaluka = a.taluka.trim().toLowerCase();
@@ -703,11 +1033,28 @@ class CitizenAppProvider extends ChangeNotifier {
         _districtAlerts = others;
         _alertsState = DataLoadState.loaded;
         _alertsError = null;
+        _alertsSyncedAt = DateTime.now();
+        _isAlertsCached = false;
+        await _cacheService.saveAlerts(
+          taluka: taluka,
+          matchingAlerts: matching,
+          districtAlerts: others,
+        );
+        _recordGlobalSync();
       } catch (err) {
-        _alerts = const [];
-        _districtAlerts = const [];
+        if (err is SahaayApiException && err.isNetworkError) {
+          _connectivity.reportNetworkFailure();
+        }
         _alertsError = err.toString();
-        _alertsState = DataLoadState.error;
+        if (_alerts.isNotEmpty || _districtAlerts.isNotEmpty) {
+          _alerts = _alerts.map((a) => a.copyWith(isCached: true)).toList();
+          _districtAlerts =
+              _districtAlerts.map((a) => a.copyWith(isCached: true)).toList();
+          _isAlertsCached = true;
+          _alertsState = DataLoadState.loaded;
+        } else {
+          _alertsState = DataLoadState.error;
+        }
       } finally {
         _inFlightAlerts = null;
         notifyListeners();
@@ -720,18 +1067,40 @@ class CitizenAppProvider extends ChangeNotifier {
 
   Future<void> loadMapOverview({bool force = false}) async {
     if (!force && _inFlightMapOverview != null) return _inFlightMapOverview!;
+    if (!force &&
+        _mapOverviewSyncedAt != null &&
+        DateTime.now().difference(_mapOverviewSyncedAt!) <
+            _softRefreshCooldown &&
+        _talukaOverviews.isNotEmpty &&
+        !_isMapOverviewCached) {
+      return;
+    }
 
     final future = () async {
-      _mapOverviewState = DataLoadState.loading;
+      if (_talukaOverviews.isEmpty) {
+        _mapOverviewState = DataLoadState.loading;
+      }
       _mapOverviewError = null;
       notifyListeners();
 
       try {
         _talukaOverviews = await _apiService.fetchAllTalukas();
         _mapOverviewState = DataLoadState.loaded;
+        _mapOverviewSyncedAt = DateTime.now();
+        _isMapOverviewCached = false;
+        await _cacheService.saveMapOverview(_talukaOverviews);
+        _recordGlobalSync();
       } catch (err) {
+        if (_isNetworkExceptionOnly(err)) {
+          _connectivity.reportNetworkFailure();
+        }
         _mapOverviewError = err.toString();
-        _mapOverviewState = DataLoadState.error;
+        if (_talukaOverviews.isNotEmpty) {
+          _isMapOverviewCached = true;
+          _mapOverviewState = DataLoadState.loaded;
+        } else {
+          _mapOverviewState = DataLoadState.error;
+        }
       } finally {
         _inFlightMapOverview = null;
         notifyListeners();
@@ -775,12 +1144,19 @@ class CitizenAppProvider extends ChangeNotifier {
     };
   }
 
-  /// Loads actual emergency shelters from Supabase `public.safe_zones`,
-  /// computes real GPS distances, and subscribes to live updates.
+  /// Loads actual emergency shelters from Supabase `public.safe_zones` with
+  /// SQLite offline fallback, real GPS distances, and realtime updates.
   Future<void> loadShelters({bool force = false}) async {
     final repo = _safeZoneRepo;
     if (repo == null) return;
     if (!force && _inFlightShelters != null) return _inFlightShelters!;
+    if (!force &&
+        _sheltersSyncedAt != null &&
+        DateTime.now().difference(_sheltersSyncedAt!) < _softRefreshCooldown &&
+        _safeZones.isNotEmpty &&
+        !_isSheltersCached) {
+      return;
+    }
 
     final future = () async {
       if (_safeZones.isEmpty) {
@@ -790,19 +1166,27 @@ class CitizenAppProvider extends ChangeNotifier {
       notifyListeners();
 
       try {
-        final liveShelters = await repo.fetchActiveShelters();
+        final liveShelters = await repo.fetchActiveShelters(limit: 100);
         _safeZones = liveShelters;
         _recomputeShelterDistances();
         _sheltersState = DataLoadState.loaded;
         _sheltersError = null;
+        _sheltersSyncedAt = DateTime.now();
+        _isSheltersCached = false;
+        await _cacheService.saveSafeZones(liveShelters);
+        _recordGlobalSync();
         _safeZoneUnsub ??= repo.subscribeToUpdates(() {
           loadShelters(force: true);
         });
       } catch (err) {
-        _sheltersError = 'Unable to load shelters from Supabase. Please retry.';
+        if (_isNetworkExceptionOnly(err)) {
+          _connectivity.reportNetworkFailure();
+        }
+        _sheltersError = 'Unable to load shelters from server. Showing cached data.';
         if (_safeZones.isEmpty) {
           _sheltersState = DataLoadState.error;
         } else {
+          _isSheltersCached = true;
           _sheltersState = DataLoadState.loaded;
         }
       } finally {
@@ -816,7 +1200,7 @@ class CitizenAppProvider extends ChangeNotifier {
   }
 
   /// Loads the authenticated citizen's private incident history from Supabase
-  /// and subscribes to authority verification/resolution updates.
+  /// with SQLite cache fallback and realtime status updates.
   Future<void> loadIncidents({bool force = false}) async {
     final repo = _incidentRepo;
     final userId = _syncedUserId;
@@ -831,18 +1215,28 @@ class CitizenAppProvider extends ChangeNotifier {
       notifyListeners();
 
       try {
-        final rows = await repo.fetchMyIncidents(userId: userId);
+        final rows = await repo.fetchMyIncidents(userId: userId, limit: 40);
         _incidents = rows;
         _incidentsState = DataLoadState.loaded;
         _incidentsError = null;
+        _incidentsSyncedAt = DateTime.now();
+        _isIncidentsCached = false;
+        await _cacheService.saveIncidents(userId, rows);
+        _recordGlobalSync();
         _incidentsUnsub ??= repo.subscribeToMyIncidents(
           userId: userId,
           onChanged: () => loadIncidents(force: true),
         );
       } catch (err) {
-        _incidentsError = 'Unable to load your incident history right now.';
+        if (_isNetworkExceptionOnly(err)) {
+          _connectivity.reportNetworkFailure();
+        }
+        _incidentsError = 'Unable to reach server for incident history.';
         if (_incidents.isEmpty) {
           _incidentsState = DataLoadState.error;
+        } else {
+          _isIncidentsCached = true;
+          _incidentsState = DataLoadState.loaded;
         }
       } finally {
         _inFlightIncidents = null;
@@ -855,6 +1249,8 @@ class CitizenAppProvider extends ChangeNotifier {
   }
 
   /// Submits a validated incident report with camera-captured geo-tagged evidence.
+  /// When offline or when upload fails due to transient network/timeout errors,
+  /// saves photo + GPS + metadata locally in SQLite for priority auto-sync.
   Future<IncidentReport> submitIncident({
     required String category,
     required String title,
@@ -870,27 +1266,109 @@ class CitizenAppProvider extends ChangeNotifier {
     if (repo == null || userId == null || userId.isEmpty) {
       throw StateError('Please sign in to submit an incident report.');
     }
+    if (!evidencePhoto.isGeoVerified ||
+        evidencePhoto.latitude == null ||
+        evidencePhoto.longitude == null) {
+      throw StateError(
+        'Geo-verified camera photograph with GPS coordinates is required.',
+      );
+    }
 
-    final created = await repo.submitIncident(
+    final requestId = OfflineDatabaseService.generateRequestId('');
+    final submittedBy =
+        _profile.fullName.trim().isNotEmpty ? _profile.fullName.trim() : 'Citizen';
+
+    if (!_connectivity.isOffline) {
+      try {
+        final created = await repo.submitIncident(
+          userId: userId,
+          submittedBy: submittedBy,
+          category: category,
+          title: title,
+          description: description,
+          severity: severity,
+          taluka: taluka,
+          location: location,
+          supportingInfo: supportingInfo,
+          evidencePhoto: evidencePhoto,
+          clientRequestId: requestId,
+        );
+
+        _incidents = [created, ..._incidents];
+        _incidentsState = DataLoadState.loaded;
+        _incidentsSyncedAt = DateTime.now();
+        _isIncidentsCached = false;
+        await _cacheService.saveIncidents(userId, _incidents);
+        _recordGlobalSync();
+        notifyListeners();
+        return created;
+      } catch (err) {
+        if (!_isTransientNetworkError(err)) {
+          rethrow;
+        }
+        _connectivity.reportNetworkFailure();
+      }
+    }
+
+    // Offline or transient network error: persist photo & metadata in SQLite queue.
+    final mediaPath = await _cacheService.database.saveOfflineMedia(
       userId: userId,
-      submittedBy: _profile.fullName.isNotEmpty ? _profile.fullName : 'Citizen',
-      category: category,
-      title: title,
-      description: description,
-      severity: severity,
-      taluka: taluka,
-      location: location,
-      supportingInfo: supportingInfo,
-      evidencePhoto: evidencePhoto,
+      fileName: 'incident_$requestId.jpg',
+      bytes: evidencePhoto.bytes,
     );
 
-    _incidents = [created, ..._incidents];
-    _incidentsState = DataLoadState.loaded;
-    notifyListeners();
-    return created;
+    final now = DateTime.now();
+    final op = QueuedSyncOperation(
+      requestId: requestId,
+      userId: userId,
+      type: QueuedOperationType.incident,
+      status: QueuedOperationStatus.pending,
+      localMediaPath: mediaPath,
+      payload: {
+        'submittedBy': submittedBy,
+        'category': category,
+        'title': title.trim(),
+        'description': description.trim(),
+        'severity': severity,
+        'taluka': taluka,
+        'location': location.trim(),
+        'supportingInfo': supportingInfo.trim(),
+        'latitude': evidencePhoto.latitude,
+        'longitude': evidencePhoto.longitude,
+        'accuracyMeters': evidencePhoto.accuracyMeters,
+        'capturedAtUtc': evidencePhoto.capturedAtUtc.toUtc().toIso8601String(),
+        'mimeType': evidencePhoto.mimeType,
+        'fileName': evidencePhoto.fileName,
+      },
+      createdAt: now,
+      updatedAt: now,
+    );
+    await _syncEngine.enqueue(op);
+
+    return IncidentReport(
+      id: requestId,
+      referenceId: 'QUEUED-${requestId.substring(0, 6).toUpperCase()}',
+      userId: userId,
+      category: category,
+      title: title.trim(),
+      severity: severity,
+      taluka: taluka,
+      locationNote: location.trim(),
+      description: description.trim(),
+      supportingInfo: supportingInfo.trim(),
+      latitude: evidencePhoto.latitude,
+      longitude: evidencePhoto.longitude,
+      locationAccuracyMeters: evidencePhoto.accuracyMeters,
+      isGeoVerified: true,
+      photoCapturedAt: evidencePhoto.capturedAtUtc,
+      submittedBy: submittedBy,
+      reportedAtLabel: 'Saved offline • Pending sync',
+      status: 'pending_sync',
+      createdAt: now,
+    );
   }
 
-  /// Loads Lost & Found reports from Supabase `public.lost_found`.
+  /// Loads Lost & Found reports from Supabase `public.lost_found` with SQLite cache fallback.
   Future<void> loadLostFound({
     String taluka = '',
     String type = '',
@@ -917,10 +1395,21 @@ class CitizenAppProvider extends ChangeNotifier {
           category: category,
           status: status,
           search: search,
+          limit: 50,
         );
         _lostFoundEntries = rows;
         _lostFoundState = DataLoadState.loaded;
         _lostFoundError = null;
+        _lostFoundSyncedAt = DateTime.now();
+        _isLostFoundCached = false;
+        if (taluka.isEmpty &&
+            type.isEmpty &&
+            category.isEmpty &&
+            status.isEmpty &&
+            search.isEmpty) {
+          await _cacheService.saveLostFound(rows);
+        }
+        _recordGlobalSync();
         _lostFoundUnsub ??= repo.subscribeToUpdates(() {
           loadLostFound(
             taluka: taluka,
@@ -932,9 +1421,15 @@ class CitizenAppProvider extends ChangeNotifier {
           );
         });
       } catch (err) {
-        _lostFoundError = 'Unable to load Lost & Found records right now.';
+        if (_isNetworkExceptionOnly(err)) {
+          _connectivity.reportNetworkFailure();
+        }
+        _lostFoundError = 'Unable to sync Lost & Found records right now.';
         if (_lostFoundEntries.isEmpty) {
           _lostFoundState = DataLoadState.error;
+        } else {
+          _isLostFoundCached = true;
+          _lostFoundState = DataLoadState.loaded;
         }
       } finally {
         _inFlightLostFound = null;
@@ -946,7 +1441,8 @@ class CitizenAppProvider extends ChangeNotifier {
     return future;
   }
 
-  /// Publishes a Lost or Found report to Supabase `public.lost_found`.
+  /// Publishes a Lost or Found report to Supabase `public.lost_found`,
+  /// queueing offline when disconnected or experiencing transient timeouts.
   Future<LostFoundEntry> createLostFoundReport({
     required LostFoundType type,
     required String title,
@@ -968,27 +1464,96 @@ class CitizenAppProvider extends ChangeNotifier {
       throw StateError('Please sign in to submit a Lost & Found report.');
     }
 
-    final created = await repo.createReport(
-      userId: userId,
-      type: type,
-      title: title,
-      category: category,
-      location: location,
-      incidentDate: incidentDate,
-      description: description,
-      contactName: contactName,
-      contactPhone: contactPhone,
-      contactPreference: contactPreference,
-      taluka: taluka,
-      imageBytes: imageBytes,
-      imageFileName: imageFileName,
-      imageMimeType: imageMimeType,
+    final requestId = OfflineDatabaseService.generateRequestId('lf');
+
+    if (!_connectivity.isOffline) {
+      try {
+        final created = await repo.createReport(
+          userId: userId,
+          type: type,
+          title: title,
+          category: category,
+          location: location,
+          incidentDate: incidentDate,
+          description: description,
+          contactName: contactName,
+          contactPhone: contactPhone,
+          contactPreference: contactPreference,
+          taluka: taluka,
+          imageBytes: imageBytes,
+          imageFileName: imageFileName,
+          imageMimeType: imageMimeType,
+          clientRequestId: requestId,
+        );
+
+        _lostFoundEntries = [created, ..._lostFoundEntries];
+        _lostFoundState = DataLoadState.loaded;
+        _lostFoundSyncedAt = DateTime.now();
+        _isLostFoundCached = false;
+        await _cacheService.saveLostFound(_lostFoundEntries);
+        _recordGlobalSync();
+        notifyListeners();
+        return created;
+      } catch (err) {
+        if (!_isTransientNetworkError(err)) {
+          rethrow;
+        }
+        _connectivity.reportNetworkFailure();
+      }
+    }
+
+    String? mediaPath;
+    if (imageBytes != null && imageBytes.isNotEmpty) {
+      mediaPath = await _cacheService.database.saveOfflineMedia(
+        userId: userId,
+        fileName: 'lf_$requestId.jpg',
+        bytes: imageBytes,
+      );
+    }
+
+    final now = DateTime.now();
+    await _syncEngine.enqueue(
+      QueuedSyncOperation(
+        requestId: requestId,
+        userId: userId,
+        type: QueuedOperationType.lostFound,
+        status: QueuedOperationStatus.pending,
+        localMediaPath: mediaPath,
+        payload: {
+          'type': type == LostFoundType.lost ? 'LOST' : 'FOUND',
+          'title': title.trim(),
+          'category': category.trim(),
+          'location': location.trim(),
+          'incidentDate': incidentDate.trim(),
+          'description': description.trim(),
+          'contactName': contactName.trim(),
+          'contactPhone': contactPhone.trim(),
+          'contactPreference': contactPreference.trim(),
+          'taluka': taluka.trim(),
+          'imageFileName': imageFileName,
+          'imageMimeType': imageMimeType,
+        },
+        createdAt: now,
+        updatedAt: now,
+      ),
     );
 
-    _lostFoundEntries = [created, ..._lostFoundEntries];
-    _lostFoundState = DataLoadState.loaded;
-    notifyListeners();
-    return created;
+    return LostFoundEntry(
+      id: requestId,
+      userId: userId,
+      type: type,
+      title: title.trim(),
+      description: description.trim(),
+      category: category.trim(),
+      location: location.trim(),
+      incidentDate: incidentDate.trim(),
+      taluka: taluka.trim(),
+      status: 'PENDING_SYNC',
+      contactName: contactName.trim(),
+      contactPhone: contactPhone.trim(),
+      contactPreference: contactPreference.trim(),
+      createdAt: now,
+    );
   }
 
   /// Deletes a Lost & Found report owned by the authenticated citizen.
@@ -1009,6 +1574,7 @@ class CitizenAppProvider extends ChangeNotifier {
     );
     _lostFoundEntries =
         _lostFoundEntries.where((e) => e.id != entry.id).toList();
+    await _cacheService.saveLostFound(_lostFoundEntries);
     notifyListeners();
   }
 
@@ -1026,6 +1592,390 @@ class CitizenAppProvider extends ChangeNotifier {
     if (_selectedSafetyCategory == category) return;
     _selectedSafetyCategory = category;
     notifyListeners();
+  }
+
+  void resetSosStatus() {
+    _sosDeliveryStatus = SosDeliveryStatus.idle;
+    _lastSosError = null;
+    notifyListeners();
+  }
+
+  /// Captures verified GPS coordinates and transmits an emergency SOS distress
+  /// signal to `POST /sos` with a unique `clientRequestId`.
+  ///
+  /// CRITICAL RELIABILITY RULE:
+  /// - NEVER marks SOS as `sent` unless the backend confirms receipt.
+  /// - When offline or unreachable, saves the SOS payload (with GPS, timestamp,
+  ///   taluka, situation details) locally in SQLite priority-0 queue as
+  ///   [SosDeliveryStatus.queuedOffline] and prioritizes it on reconnection.
+  Future<bool> submitSosEmergency({
+    required String emergencyType,
+    required int peopleCount,
+    required String notes,
+  }) async {
+    _sosDeliveryStatus = SosDeliveryStatus.sending;
+    _lastSosError = null;
+    _lastSosId = null;
+    notifyListeners();
+
+    final requestId = OfflineDatabaseService.generateRequestId('sos');
+
+    try {
+      var lat = _currentLat;
+      var lng = _currentLong;
+      final locResult = await _locationService.resolveCurrentPosition(
+        requestPermissionIfNeeded: true,
+        highAccuracy: true,
+      );
+      _locationStatus = locResult.status;
+      _locationErrorMessage = locResult.errorMessage;
+
+      if (locResult.hasCoordinates) {
+        lat = locResult.latitude;
+        lng = locResult.longitude;
+        _currentLat = lat;
+        _currentLong = lng;
+        _recomputeShelterDistances();
+      } else if (lat == null || lng == null) {
+        final fallback = GeoUtils.findTaluka(_selectedTaluka);
+        if (locResult.status == LocationStateStatus.deniedForever ||
+            locResult.status == LocationStateStatus.serviceDisabled ||
+            locResult.status == LocationStateStatus.denied) {
+          _sosDeliveryStatus = SosDeliveryStatus.failed;
+          _lastSosError = locResult.errorMessage ??
+              'Location permission is required to send verified GPS coordinates with your SOS.';
+          notifyListeners();
+          return false;
+        }
+        lat = fallback.lat;
+        lng = fallback.long;
+      }
+
+      final contactName = _profile.fullName.trim().isNotEmpty
+          ? _profile.fullName.trim()
+          : 'Citizen';
+      final contactPhone = _profile.phone.trim();
+      final placeDesc = _locationLabel?.trim().isNotEmpty == true
+          ? _locationLabel!.trim()
+          : '$_selectedTaluka, Maharashtra';
+      final combinedAddress =
+          notes.trim().isNotEmpty ? '$placeDesc • ${notes.trim()}' : placeDesc;
+      final specialNeeds = notes.trim().isNotEmpty ? notes.trim() : 'None';
+
+      final userId = (_syncedUserId != null && _syncedUserId!.isNotEmpty)
+          ? _syncedUserId!
+          : 'anonymous_citizen';
+      final now = DateTime.now();
+
+      final sosOp = QueuedSyncOperation(
+        requestId: requestId,
+        userId: userId,
+        type: QueuedOperationType.sos,
+        status: QueuedOperationStatus.pending,
+        payload: {
+          'taluka': _selectedTaluka,
+          'lat': lat!,
+          'long': lng!,
+          'victimCount': peopleCount,
+          'waterLevel': emergencyType,
+          'contactName': contactName,
+          'contactPhone': contactPhone,
+          'addressDescription': combinedAddress,
+          'specialNeeds': specialNeeds,
+          'locationSummary':
+              '${lat.toStringAsFixed(4)}°N, ${lng.toStringAsFixed(4)}°E ($placeDesc)',
+        },
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      if (_connectivity.isOffline) {
+        await _syncEngine.enqueue(sosOp);
+        _sosDeliveryStatus = SosDeliveryStatus.queuedOffline;
+        _lastSosTimestamp = now;
+        _lastSosLocationSummary =
+            '${lat.toStringAsFixed(4)}°N, ${lng.toStringAsFixed(4)}°E ($placeDesc)';
+        _lastSosError =
+            'You are offline. SOS is saved locally and will auto-send immediately when connection returns. Call 112 now for urgent help.';
+        notifyListeners();
+        return false;
+      }
+
+      final response = await _apiService.submitSos(
+        taluka: _selectedTaluka,
+        lat: lat,
+        long: lng,
+        victimCount: peopleCount,
+        waterLevel: emergencyType,
+        contactName: contactName,
+        contactPhone: contactPhone,
+        addressDescription: combinedAddress,
+        specialNeeds: specialNeeds,
+        clientRequestId: requestId,
+      );
+
+      final isSuccess = response['success'] == true || response['sos'] is Map;
+      if (!isSuccess) {
+        await _syncEngine.enqueue(sosOp);
+        _sosDeliveryStatus = SosDeliveryStatus.queuedOffline;
+        _lastSosError =
+            'EOC server did not confirm SOS receipt. Saved locally for automatic retry — call 112 immediately.';
+        notifyListeners();
+        return false;
+      }
+
+      final sosObj = response['sos'];
+      _lastSosId = sosObj is Map ? sosObj['id']?.toString() : null;
+      _lastSosTimestamp = DateTime.now();
+      _lastSosLocationSummary =
+          '${lat.toStringAsFixed(4)}°N, ${lng.toStringAsFixed(4)}°E ($placeDesc)';
+      _sosDeliveryStatus = SosDeliveryStatus.sent;
+      _lastSosError = null;
+      _recordGlobalSync();
+      notifyListeners();
+      return true;
+    } catch (err) {
+      if (_isTransientNetworkError(err) &&
+          _currentLat != null &&
+          _currentLong != null) {
+        _connectivity.reportNetworkFailure();
+        final placeDesc = _locationLabel?.trim().isNotEmpty == true
+            ? _locationLabel!.trim()
+            : '$_selectedTaluka, Maharashtra';
+        final userId = (_syncedUserId != null && _syncedUserId!.isNotEmpty)
+            ? _syncedUserId!
+            : 'anonymous_citizen';
+        final now = DateTime.now();
+        await _syncEngine.enqueue(
+          QueuedSyncOperation(
+            requestId: requestId,
+            userId: userId,
+            type: QueuedOperationType.sos,
+            status: QueuedOperationStatus.pending,
+            payload: {
+              'taluka': _selectedTaluka,
+              'lat': _currentLat!,
+              'long': _currentLong!,
+              'victimCount': peopleCount,
+              'waterLevel': emergencyType,
+              'contactName': _profile.fullName.trim().isNotEmpty
+                  ? _profile.fullName.trim()
+                  : 'Citizen',
+              'contactPhone': _profile.phone.trim(),
+              'addressDescription': notes.trim().isNotEmpty
+                  ? '$placeDesc • ${notes.trim()}'
+                  : placeDesc,
+              'specialNeeds': notes.trim().isNotEmpty ? notes.trim() : 'None',
+              'locationSummary':
+                  '${_currentLat!.toStringAsFixed(4)}°N, ${_currentLong!.toStringAsFixed(4)}°E ($placeDesc)',
+            },
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        _sosDeliveryStatus = SosDeliveryStatus.queuedOffline;
+        _lastSosTimestamp = now;
+        _lastSosLocationSummary =
+            '${_currentLat!.toStringAsFixed(4)}°N, ${_currentLong!.toStringAsFixed(4)}°E ($placeDesc)';
+        _lastSosError =
+            'Network unstable: SOS saved locally and queued for priority auto-send. Call 112 immediately.';
+        notifyListeners();
+        return false;
+      }
+
+      _sosDeliveryStatus = SosDeliveryStatus.failed;
+      _lastSosError = err.toString().isNotEmpty
+          ? err.toString()
+          : 'Unable to deliver SOS to EOC server. Please call 112 immediately.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<SyncOpAttemptResult> _executeQueuedSos(QueuedSyncOperation op) async {
+    try {
+      final p = op.payload;
+      final response = await _apiService.submitSos(
+        taluka: (p['taluka'] ?? _selectedTaluka).toString(),
+        lat: (p['lat'] as num).toDouble(),
+        long: (p['long'] as num).toDouble(),
+        victimCount: (p['victimCount'] as num?)?.toInt() ?? 1,
+        waterLevel: (p['waterLevel'] ?? 'Flood / Water Trapped').toString(),
+        contactName: (p['contactName'] ?? 'Citizen').toString(),
+        contactPhone: (p['contactPhone'] ?? '').toString(),
+        addressDescription: (p['addressDescription'] ?? '').toString(),
+        specialNeeds: (p['specialNeeds'] ?? 'None').toString(),
+        clientRequestId: op.requestId,
+      );
+      final isSuccess = response['success'] == true || response['sos'] is Map;
+      if (!isSuccess) {
+        return const SyncOpAttemptResult.transientFailure(
+          'Backend did not confirm SOS receipt.',
+        );
+      }
+      final sosObj = response['sos'];
+      final remoteId = sosObj is Map ? sosObj['id']?.toString() : null;
+      _lastSosId = remoteId;
+      _lastSosTimestamp = DateTime.now();
+      _lastSosLocationSummary = p['locationSummary']?.toString();
+      _sosDeliveryStatus = SosDeliveryStatus.sent;
+      _lastSosError = null;
+      _recordGlobalSync();
+      return SyncOpAttemptResult.success(remoteId: remoteId);
+    } on SahaayApiException catch (err) {
+      if (err.isNetworkError || (err.statusCode ?? 0) >= 500) {
+        return SyncOpAttemptResult.transientFailure(err.message);
+      }
+      return SyncOpAttemptResult.permanentFailure(err.message);
+    } catch (err) {
+      if (_isTransientNetworkError(err)) {
+        return SyncOpAttemptResult.transientFailure(err.toString());
+      }
+      return SyncOpAttemptResult.permanentFailure(err.toString());
+    }
+  }
+
+  Future<SyncOpAttemptResult> _executeQueuedIncident(
+    QueuedSyncOperation op,
+  ) async {
+    final repo = _incidentRepo;
+    if (repo == null) {
+      return const SyncOpAttemptResult.transientFailure(
+        'Incident repository unavailable.',
+      );
+    }
+    try {
+      final mediaPath = op.localMediaPath ?? '';
+      final bytes = mediaPath.isNotEmpty
+          ? await _cacheService.database.readOfflineMedia(mediaPath)
+          : null;
+      if (bytes == null || bytes.isEmpty) {
+        return const SyncOpAttemptResult.permanentFailure(
+          'Captured evidence photograph could not be read from local storage.',
+        );
+      }
+      final p = op.payload;
+      final evidence = CapturedEvidencePhoto(
+        bytes: bytes,
+        fileName: (p['fileName'] ?? 'incident_photo.jpg').toString(),
+        mimeType: (p['mimeType'] ?? 'image/jpeg').toString(),
+        capturedAtUtc: DateTime.tryParse(
+              (p['capturedAtUtc'] ?? '').toString(),
+            ) ??
+            op.createdAt.toUtc(),
+        isGeoVerified: true,
+        latitude: (p['latitude'] as num?)?.toDouble(),
+        longitude: (p['longitude'] as num?)?.toDouble(),
+        accuracyMeters: (p['accuracyMeters'] as num?)?.toDouble(),
+      );
+
+      final created = await repo.submitIncident(
+        userId: op.userId,
+        submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
+        category: (p['category'] ?? 'Waterlogging').toString(),
+        title: (p['title'] ?? '').toString(),
+        description: (p['description'] ?? '').toString(),
+        severity: (p['severity'] ?? 'Moderate').toString(),
+        taluka: (p['taluka'] ?? 'Chiplun').toString(),
+        location: (p['location'] ?? '').toString(),
+        supportingInfo: (p['supportingInfo'] ?? '').toString(),
+        evidencePhoto: evidence,
+        clientRequestId: op.requestId,
+      );
+
+      if (!_incidents.any((i) => i.id == created.id)) {
+        _incidents = [created, ..._incidents];
+      }
+      _incidentsState = DataLoadState.loaded;
+      _incidentsSyncedAt = DateTime.now();
+      _isIncidentsCached = false;
+      await _cacheService.saveIncidents(op.userId, _incidents);
+      _recordGlobalSync();
+      return SyncOpAttemptResult.success(remoteId: created.displayReference);
+    } catch (err) {
+      if (_isTransientNetworkError(err)) {
+        return SyncOpAttemptResult.transientFailure(err.toString());
+      }
+      return SyncOpAttemptResult.permanentFailure(err.toString());
+    }
+  }
+
+  Future<SyncOpAttemptResult> _executeQueuedLostFound(
+    QueuedSyncOperation op,
+  ) async {
+    final repo = _lostFoundRepo;
+    if (repo == null) {
+      return const SyncOpAttemptResult.transientFailure(
+        'Lost & Found repository unavailable.',
+      );
+    }
+    try {
+      Uint8List? imageBytes;
+      final mediaPath = op.localMediaPath ?? '';
+      if (mediaPath.isNotEmpty) {
+        imageBytes = await _cacheService.database.readOfflineMedia(mediaPath);
+      }
+      final p = op.payload;
+      final type = (p['type'] ?? 'LOST').toString().toUpperCase() == 'FOUND'
+          ? LostFoundType.found
+          : LostFoundType.lost;
+      final created = await repo.createReport(
+        userId: op.userId,
+        type: type,
+        title: (p['title'] ?? '').toString(),
+        category: (p['category'] ?? 'Other').toString(),
+        location: (p['location'] ?? '').toString(),
+        incidentDate: (p['incidentDate'] ?? '').toString(),
+        description: (p['description'] ?? '').toString(),
+        contactName: (p['contactName'] ?? '').toString(),
+        contactPhone: (p['contactPhone'] ?? '').toString(),
+        contactPreference: (p['contactPreference'] ?? 'Phone Call').toString(),
+        taluka: (p['taluka'] ?? 'Chiplun').toString(),
+        imageBytes: imageBytes,
+        imageFileName: p['imageFileName']?.toString(),
+        imageMimeType: p['imageMimeType']?.toString(),
+        clientRequestId: op.requestId,
+      );
+
+      if (!_lostFoundEntries.any((e) => e.id == created.id)) {
+        _lostFoundEntries = [created, ..._lostFoundEntries];
+      }
+      _lostFoundState = DataLoadState.loaded;
+      _lostFoundSyncedAt = DateTime.now();
+      _isLostFoundCached = false;
+      await _cacheService.saveLostFound(_lostFoundEntries);
+      _recordGlobalSync();
+      return SyncOpAttemptResult.success(remoteId: created.id);
+    } catch (err) {
+      if (_isTransientNetworkError(err)) {
+        return SyncOpAttemptResult.transientFailure(err.toString());
+      }
+      return SyncOpAttemptResult.permanentFailure(err.toString());
+    }
+  }
+
+  bool _isNetworkExceptionOnly(Object err) {
+    if (err is SahaayApiException) {
+      return err.isNetworkError;
+    }
+    return _isTransientNetworkError(err);
+  }
+
+  bool _isTransientNetworkError(Object err) {
+    if (err is SahaayApiException) {
+      return err.isNetworkError || (err.statusCode ?? 0) >= 500;
+    }
+    if (err is TimeoutException ||
+        err is SocketException ||
+        err is http.ClientException) {
+      return true;
+    }
+    final msg = err.toString().toLowerCase();
+    return msg.contains('socket') ||
+        msg.contains('timeout') ||
+        msg.contains('timed out') ||
+        msg.contains('failed host lookup') ||
+        msg.contains('connection');
   }
 
   void setTabIndex(int index) {
@@ -1056,6 +2006,10 @@ class CitizenAppProvider extends ChangeNotifier {
   @override
   void dispose() {
     _clearSubscriptions();
+    _connectivity.removeListener(_onConnectivityOrSyncChanged);
+    _syncEngine.removeListener(_onConnectivityOrSyncChanged);
+    _syncEngine.dispose();
+    _connectivity.dispose();
     super.dispose();
   }
 }

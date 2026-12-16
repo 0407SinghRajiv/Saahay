@@ -236,9 +236,16 @@ async def fetch_river_flood_forecast(
         response = await glofas_http_client.get(url)
         response.raise_for_status()
         raw_data = response.json()
+        is_fallback = False
     except Exception as e:
-        print(f"[GloFAS API Warning] {url} failed: {e}. Using fallback baseline.")
+        print(f"[GloFAS API Warning] {url} failed: {e}.")
+        if cache_key in TELEMETRY_CACHE:
+            cached_result = dict(TELEMETRY_CACHE[cache_key]["data"])
+            cached_result["cached"] = True
+            cached_result["stale"] = True
+            return cached_result
         raw_data = generate_fallback_glofas_data(b_cfg, clean_date)
+        is_fallback = True
         
     daily = raw_data.get("daily", {})
     dates = daily.get("time", [])
@@ -344,14 +351,18 @@ async def fetch_river_flood_forecast(
         "requires_authority_review": current_status in ["WARNING", "DANGER"],
         "provider": "Copernicus GloFAS / ECMWF via Open-Meteo",
         "last_updated": datetime.now().isoformat(),
+        "cached": False,
+        "stale": False,
+        "is_fallback": is_fallback,
         "forecast_7days": forecast_timeline
     }
-    
-    # Save in Cache
-    TELEMETRY_CACHE[cache_key] = {
-        "timestamp": now,
-        "data": result
-    }
+
+    # Only cache genuine telemetry (never cache fallback baseline as live data)
+    if not is_fallback:
+        TELEMETRY_CACHE[cache_key] = {
+            "timestamp": now,
+            "data": result
+        }
     
     return result
 

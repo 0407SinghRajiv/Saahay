@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 /// SAHAAY Design System color palette.
 ///
 /// Built around an Ink-tinted neutral ramp anchored to SAHAAY Navy (`#102A43`)
-/// and Background (`#F4F7FB`), with semantic accents reserved strictly for
+/// and Background (`#F2F6FC`), with semantic accents reserved strictly for
 /// primary actions, emergency alerts, warnings, and safe status.
 abstract final class AppColors {
   // Brand & Semantic Accents
@@ -14,8 +14,19 @@ abstract final class AppColors {
   static const Color warningYellow = Color(0xFFCA8A04);
   static const Color safeGreen = Color(0xFF2E7D32);
 
+  // Dashboard Rich Surfaces & Gradients
+  static const Color weatherBlueTop = Color(0xFF3B8DF3);
+  static const Color weatherBlueBottom = Color(0xFF165EC9);
+  static const Color emergencyNavyTop = Color(0xFF142F4F);
+  static const Color emergencyNavyBottom = Color(0xFF0A1B30);
+  static const Color alertPinkBg = Color(0xFFFFF1F2);
+  static const Color alertPinkBorder = Color(0xFFFECDD3);
+  static const Color safeGreenCardBg = Color(0xFFEAF7EE);
+  static const Color safeGreenCardBorder = Color(0xFFBCE3C8);
+  static const Color cardShadow = Color(0x14102A43);
+
   // Neutral Surface Ramp
-  static const Color background = Color(0xFFF4F7FB);
+  static const Color background = Color(0xFFF2F6FC);
   static const Color surface = Color(0xFFFFFFFF);
   static const Color surfaceSubtle = Color(0xFFEDF2F7);
   static const Color surfaceRaised = Color(0xFFE6EEF6);

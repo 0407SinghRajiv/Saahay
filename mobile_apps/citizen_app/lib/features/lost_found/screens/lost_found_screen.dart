@@ -9,6 +9,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../models/lost_found_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/status_badge.dart';
 
 /// Community Lost & Found screen replicating the SAHAAY website module
@@ -364,6 +365,21 @@ class _LostFoundScreenState extends State<LostFoundScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  OfflineSyncBanner(
+                    networkStatus: provider.networkStatus,
+                    isSyncing: provider.isBackgroundSyncing,
+                    pendingCount: provider.pendingSyncCount,
+                    failedCount: provider.failedSyncCount,
+                    lastSyncAt:
+                        provider.lostFoundSyncedAt ?? provider.lastSyncAt,
+                    isShowingCachedData: provider.isLostFoundCached,
+                    onRetrySync: _refresh,
+                  ),
+                  SyncTimestampChip(
+                    syncedAt: provider.lostFoundSyncedAt,
+                    isCached: provider.isLostFoundCached,
+                    isSyncing: provider.lostFoundState == DataLoadState.loading,
+                  ),
                   SegmentedButton<bool>(
                     segments: [
                       ButtonSegment(
@@ -813,7 +829,7 @@ class _CreateLostFoundSheetState extends State<_CreateLostFoundSheet> {
       _formError = null;
     });
     try {
-      await widget.provider.createLostFoundReport(
+      final created = await widget.provider.createLostFoundReport(
         type: _reportType,
         title: _titleController.text,
         category: _category,
@@ -831,9 +847,14 @@ class _CreateLostFoundSheetState extends State<_CreateLostFoundSheet> {
       if (!mounted) return;
       final messenger = ScaffoldMessenger.maybeOf(context);
       Navigator.of(context).pop();
+      final isQueued = created.status == 'PENDING_SYNC';
       messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Lost & Found report published to SAHAAY!'),
+        SnackBar(
+          content: Text(
+            isQueued
+                ? 'Saved offline! Report queued for automatic upload when online.'
+                : 'Lost & Found report published to SAHAAY!',
+          ),
         ),
       );
     } catch (err) {

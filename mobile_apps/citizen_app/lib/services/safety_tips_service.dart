@@ -174,6 +174,44 @@ class SafetyTipsService {
       isDo: false,
       text: 'Do not touch downed power lines or flooded coastal transformers',
     ),
+
+    // HEATWAVE — NDMA / IMD Citizen Preparedness Guidance
+    SafetyTipItem(
+      id: 'heat-do-1',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: true,
+      text: 'Drink sufficient water regularly even if not thirsty, and carry ORS or buttermilk',
+    ),
+    SafetyTipItem(
+      id: 'heat-do-2',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: true,
+      text: 'Wear lightweight, light-colored, loose cotton clothing and cover your head outdoors',
+    ),
+    SafetyTipItem(
+      id: 'heat-do-3',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: true,
+      text: 'Keep homes cool with curtains or damp cloths and check on elderly neighbors and infants',
+    ),
+    SafetyTipItem(
+      id: 'heat-dont-1',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: false,
+      text: 'Do not step out or perform strenuous labor between 12:00 PM and 3:00 PM peak sun',
+    ),
+    SafetyTipItem(
+      id: 'heat-dont-2',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: false,
+      text: 'Do not leave children or pets inside parked vehicles under any circumstances',
+    ),
+    SafetyTipItem(
+      id: 'heat-dont-3',
+      category: SafetyDisasterCategory.heatwave,
+      isDo: false,
+      text: 'Do not consume alcohol, tea, coffee, or sugary carbonated drinks that dehydrate the body',
+    ),
   ];
 
   List<SafetyTipItem> getTips({

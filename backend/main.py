@@ -1,14 +1,16 @@
 import asyncio
 import sys
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 _BACKEND_DIR = str(Path(__file__).resolve().parent)
@@ -29,14 +31,20 @@ from sms_service import (
     TWILIO_PHONE_NUMBER
 )
 
+_SERVER_STARTED_AT = time.time()
+_CACHE_WARMUP_DONE = False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Warms up the Open-Meteo cache after boot without blocking port binding or health checks."""
     async def _warm():
+        global _CACHE_WARMUP_DONE
         try:
             await asyncio.sleep(1.5)
             print("Warming up Open-Meteo cache for all 9 talukas...")
             await fetch_all_talukas_batch()
+            _CACHE_WARMUP_DONE = True
             print("Cache warmup complete! Prediction latency is now sub-millisecond.")
         except asyncio.CancelledError:
             pass
@@ -58,6 +66,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Enable gzip response compression to minimize mobile payload size on 2G/3G networks
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
 # Enable CORS for local React dev servers
 app.add_middleware(
     CORSMiddleware,
@@ -66,6 +77,54 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Bounded idempotency cache for preventing duplicate SOS/report submissions on flaky retries
+IDEMPOTENCY_STORE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+MAX_IDEMPOTENCY_ENTRIES = 2000
+
+
+def _check_idempotency(scope: str, client_request_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    key_raw = (client_request_id or "").strip()
+    if not key_raw:
+        return None
+    full_key = f"{scope}:{key_raw}"
+    existing = IDEMPOTENCY_STORE.get(full_key)
+    if existing is not None:
+        IDEMPOTENCY_STORE.move_to_end(full_key)
+        copy_res = dict(existing)
+        copy_res["deduplicated"] = True
+        return copy_res
+    return None
+
+
+def _store_idempotency(scope: str, client_request_id: Optional[str], response_payload: Dict[str, Any]) -> None:
+    key_raw = (client_request_id or "").strip()
+    if not key_raw:
+        return
+    full_key = f"{scope}:{key_raw}"
+    IDEMPOTENCY_STORE[full_key] = dict(response_payload)
+    IDEMPOTENCY_STORE.move_to_end(full_key)
+    while len(IDEMPOTENCY_STORE) > MAX_IDEMPOTENCY_ENTRIES:
+        IDEMPOTENCY_STORE.popitem(last=False)
+
+
+def _paginate_list(
+    items: List[Dict[str, Any]],
+    response: Response,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    total = len(items)
+    safe_offset = max(0, offset)
+    response.headers["X-Total-Count"] = str(total)
+    if limit is None:
+        return items[safe_offset:] if safe_offset > 0 else items
+    safe_limit = max(1, min(200, limit))
+    sliced = items[safe_offset: safe_offset + safe_limit]
+    response.headers["X-Limit"] = str(safe_limit)
+    response.headers["X-Offset"] = str(safe_offset)
+    response.headers["X-Has-More"] = "true" if (safe_offset + len(sliced)) < total else "false"
+    return sliced
 
 # Shared high-performance HTTP client with connection pooling and keep-alive
 client_limits = httpx.Limits(max_keepalive_connections=50, max_connections=100, keepalive_expiry=120.0)
@@ -555,12 +614,24 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
 
 @app.get("/")
 @app.get("/health")
-def read_root():
-    return {"message": "Sahaay Flood Risk Prediction API operational", "status": "online"}
+def read_root(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "message": "Sahaay Flood Risk Prediction API operational",
+        "status": "online",
+        "service": "sahaay-api",
+        "version": "2.0.0",
+        "ml_ready": ml_service.model is not None,
+        "cache_warmed": _CACHE_WARMUP_DONE,
+        "cached_weather_entries": len(WEATHER_CACHE),
+        "uptime_sec": round(time.time() - _SERVER_STARTED_AT, 1),
+        "server_time": datetime.now().isoformat(),
+    }
 
 @app.get("/talukas")
-def get_talukas():
+def get_talukas(response: Response):
     """Returns static list of talukas in Ratnagiri district with coordinates."""
+    response.headers["Cache-Control"] = "public, max-age=3600"
     return TALUKAS
 
 @app.get("/all-talukas")
@@ -720,9 +791,171 @@ async def predict_risk(req: PredictRequest):
     return res
 
 @app.get("/metadata")
-def get_metadata():
+def get_metadata(response: Response):
     """Returns Random Forest model training metadata, parameters, and evaluation metrics."""
+    response.headers["Cache-Control"] = "public, max-age=3600"
     return ml_service.get_metadata()
+
+
+@app.get("/dashboard/{taluka}")
+async def get_citizen_dashboard_bundle(
+    taluka: str,
+    response: Response,
+    date: Optional[str] = None,
+    include_shelters: bool = False,
+    alerts_limit: int = Query(default=20, ge=1, le=100),
+):
+    """
+    COMBINED CITIZEN DASHBOARD ENDPOINT:
+    Returns compact weather, GloFAS river telemetry, ML flood prediction, and active
+    alerts for [taluka] in ONE compressed HTTP round-trip (cuts 4 calls down to 1
+    on 2G/3G networks and isolates upstream failures per widget).
+    """
+    start_time = time.perf_counter()
+    t_info = find_taluka(taluka)
+    if not t_info:
+        raise HTTPException(status_code=404, detail=f"Taluka '{taluka}' not found in Ratnagiri district")
+
+    taluka_name = t_info["name"]
+    errors: Dict[str, str] = {}
+    weather_payload: Optional[Dict[str, Any]] = None
+    prediction_payload: Optional[Dict[str, Any]] = None
+    river_payload: Optional[Dict[str, Any]] = None
+    weather_cached = False
+
+    async def _load_weather_and_ml():
+        nonlocal weather_payload, prediction_payload, weather_cached
+        cache_key = f"{t_info['lat']:.3f}_{t_info['long']:.3f}_{date or 'live'}"
+        weather_cached = cache_key in WEATHER_CACHE
+        data = await fetch_openmeteo_data(t_info["lat"], t_info["long"], date_str=date)
+        full_weather = format_weather_payload(t_info, data, date_str=date)
+        # Strip heavy raw_daily array for mobile bandwidth optimization
+        weather_payload = {k: v for k, v in full_weather.items() if k != "raw_daily"}
+
+        daily = data.get("daily", {})
+        curr_hum = data.get("current", {}).get("relative_humidity_2m", 85.0)
+        feat = ml_service.compute_features_from_openmeteo(
+            taluka_name,
+            daily,
+            curr_hum,
+            target_date_str=date,
+        )
+        pred = ml_service.predict(feat)
+        pred["taluka"] = taluka_name
+        check_and_create_ai_draft_alert(taluka_name, pred, full_weather, date)
+        prediction_payload = {
+            "taluka": pred.get("taluka", taluka_name),
+            "risk_level": pred.get("risk_level", "Low"),
+            "probability": pred.get("probability", 0.0),
+            "deployment_threshold": pred.get("deployment_threshold", 0.16),
+        }
+
+    async def _load_river():
+        nonlocal river_payload
+        river_payload = await fetch_river_flood_forecast(
+            lat=t_info["lat"],
+            lon=t_info["long"],
+            taluka=taluka_name,
+            date=date,
+        )
+
+    results = await asyncio.gather(
+        _load_weather_and_ml(),
+        _load_river(),
+        return_exceptions=True,
+    )
+    if isinstance(results[0], Exception):
+        errors["weather_and_ml"] = str(results[0])
+    if isinstance(results[1], Exception):
+        errors["river_telemetry"] = str(results[1])
+
+    all_active = [a for a in ALERTS_STORE if a.get("status") == "broadcasted"]
+    matching_alerts = [
+        a for a in all_active
+        if matches_taluka(a, taluka_name) or str(a.get("taluka", "")).strip().lower() == "all"
+    ]
+    district_alerts = [
+        a for a in all_active
+        if a not in matching_alerts
+    ]
+
+    bundle: Dict[str, Any] = {
+        "taluka": taluka_name,
+        "talukaId": t_info.get("id", taluka_name.lower()),
+        "server_time": datetime.now().isoformat(),
+        "weather": weather_payload,
+        "river_telemetry": river_payload,
+        "prediction": prediction_payload,
+        "alerts": matching_alerts[:alerts_limit],
+        "district_alerts": district_alerts[:alerts_limit],
+        "district_alerts_count": len(district_alerts),
+        "cached": weather_cached,
+        "errors": errors,
+        "response_time_ms": round((time.perf_counter() - start_time) * 1000, 1),
+    }
+
+    if include_shelters:
+        bundle["shelters"] = [s for s in SHELTERS_STORE if matches_taluka(s, taluka_name)]
+
+    response.headers["Cache-Control"] = "private, max-age=60"
+    return bundle
+
+
+@app.get("/authority/dashboard")
+async def get_authority_dashboard_bundle(
+    response: Response,
+    taluka: Optional[str] = None,
+    sos_limit: int = Query(default=30, ge=1, le=200),
+    incidents_limit: int = Query(default=30, ge=1, le=200),
+    alerts_limit: int = Query(default=30, ge=1, le=200),
+    include_telemetry: bool = True,
+):
+    """
+    COMBINED AUTHORITY COMMAND ENDPOINT:
+    Returns operational KPIs, SOS queue, pending/active alerts, safe zones,
+    rescue units, damage reports, and optional basin telemetry in ONE compressed payload.
+    """
+    start_time = time.perf_counter()
+    filter_taluka = None if (not taluka or taluka.strip().lower() in ["all", "all district (ratnagiri)", "district"]) else taluka
+
+    sos_list = [s for s in SOS_STORE if matches_taluka(s, filter_taluka)]
+    alerts_list = [a for a in ALERTS_STORE if matches_taluka(a, filter_taluka)]
+    shelters_list = [s for s in SHELTERS_STORE if matches_taluka(s, filter_taluka)]
+    teams_list = [t for t in RESOURCE_TEAMS_STORE if matches_taluka(t, filter_taluka)]
+    damage_list = [d for d in DAMAGE_PHOTOS_STORE if matches_taluka(d, filter_taluka)]
+
+    telemetry_data: Optional[Dict[str, Any]] = None
+    if include_telemetry:
+        try:
+            telemetry_data = await fetch_all_river_flood_forecasts()
+        except Exception:
+            telemetry_data = None
+
+    pending_sos = sum(1 for s in sos_list if str(s.get("status", "")).upper() == "PENDING")
+    open_incidents = sum(1 for d in damage_list if str(d.get("status", "")).lower() != "resolved")
+    available_beds = sum(int(s.get("available_beds", 0) or 0) for s in shelters_list)
+
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "server_time": datetime.now().isoformat(),
+        "taluka": filter_taluka or "All District (Ratnagiri)",
+        "kpis": {
+            "pending_sos": pending_sos,
+            "total_sos": len(sos_list),
+            "open_incidents": open_incidents,
+            "available_beds": available_beds,
+            "rescue_units": len(teams_list),
+            "pending_alerts": sum(1 for a in alerts_list if a.get("status") == "pending_review"),
+            "active_alerts": sum(1 for a in alerts_list if a.get("status") == "broadcasted"),
+        },
+        "sos": sos_list[:sos_limit],
+        "alerts": alerts_list[:alerts_limit],
+        "shelters": shelters_list,
+        "resource_teams": teams_list,
+        "damage_photos": damage_list[:incidents_limit],
+        "river_telemetry": telemetry_data,
+        "response_time_ms": round((time.perf_counter() - start_time) * 1000, 1),
+    }
 
 @app.get("/reverse-geocode")
 async def reverse_geocode(lat: float, lon: float):
@@ -765,6 +998,7 @@ class AlertBroadcastRequest(BaseModel):
     broadcasted_by: Optional[str] = "District Disaster Management Authority"
     role: Optional[str] = "DISTRICT_AUTHORITY"
     target_phones: Optional[List[str]] = None
+    client_request_id: Optional[str] = None
 
 class SafePlaceCreateRequest(BaseModel):
     talukaId: str
@@ -836,6 +1070,7 @@ class SOSCreateRequest(BaseModel):
     contact_phone: Optional[str] = ""
     address_description: Optional[str] = "Near riverside lowlands"
     priority: Optional[str] = "CRITICAL"
+    client_request_id: Optional[str] = None
 
 class SOSUpdateRequest(BaseModel):
     status: str
@@ -855,6 +1090,7 @@ class LostFoundCreateRequest(BaseModel):
     photo_url: Optional[str] = None
     lat: Optional[float] = None
     long: Optional[float] = None
+    client_request_id: Optional[str] = None
 
 class LostFoundUpdateRequest(BaseModel):
     status: str
@@ -871,6 +1107,7 @@ class DamagePhotoCreateRequest(BaseModel):
     photo_url: Optional[str] = None
     lat: Optional[float] = None
     long: Optional[float] = None
+    client_request_id: Optional[str] = None
 
 class DamagePhotoVerifyRequest(BaseModel):
     status: str = "verified"
@@ -1434,30 +1671,47 @@ def get_authorities():
 
 # --- ALERTS ---
 @app.get("/alerts/active")
-def get_active_alerts(taluka: Optional[str] = None):
-    """Returns alerts approved and broadcasted to citizens."""
+def get_active_alerts(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns alerts approved and broadcasted to citizens with optional pagination."""
     active = [a for a in ALERTS_STORE if a.get("status") == "broadcasted"]
     if taluka:
         active = [a for a in active if matches_taluka(a, taluka)]
-    return active
+    return _paginate_list(active, response, limit=limit, offset=offset)
 
 @app.get("/alerts/pending")
-def get_pending_alerts(taluka: Optional[str] = None):
+def get_pending_alerts(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
     """Returns AI-generated alerts awaiting human authority verification."""
     pending = [a for a in ALERTS_STORE if a.get("status") == "pending_review"]
     if taluka:
         pending = [a for a in pending if matches_taluka(a, taluka)]
-    return pending
+    return _paginate_list(pending, response, limit=limit, offset=offset)
 
 @app.get("/alerts/all")
-def get_all_alerts(taluka: Optional[str] = None):
+def get_all_alerts(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
     """Returns all alerts for authority monitoring."""
-    if taluka:
-        return [a for a in ALERTS_STORE if matches_taluka(a, taluka)]
-    return ALERTS_STORE
+    items = [a for a in ALERTS_STORE if matches_taluka(a, taluka)] if taluka else ALERTS_STORE
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/alerts/broadcast")
-def broadcast_alert(req: AlertBroadcastRequest):
+def broadcast_alert(
+    req: AlertBroadcastRequest,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+):
     """Authority broadcasts an alert to single, multiple, or all talukas. Protected by server-side role check."""
     user_role = (req.role or "").strip().upper()
     if user_role not in ["DISTRICT_AUTHORITY", "TALUKA_AUTHORITY", "AUTHORITY"]:
@@ -1465,6 +1719,11 @@ def broadcast_alert(req: AlertBroadcastRequest):
             status_code=403,
             detail="Forbidden: Only verified authorities can broadcast emergency alerts."
         )
+
+    dedup_key = req.client_request_id or x_idempotency_key
+    existing = _check_idempotency("alert_broadcast", dedup_key)
+    if existing is not None:
+        return existing
 
     created_alerts = []
     now_iso = datetime.now().isoformat()
@@ -1506,7 +1765,7 @@ def broadcast_alert(req: AlertBroadcastRequest):
             helpline=req.helpline or "02352-222233"
         )
 
-    return {
+    payload = {
         "success": True,
         "count": len(created_alerts),
         "alerts": created_alerts,
@@ -1514,6 +1773,8 @@ def broadcast_alert(req: AlertBroadcastRequest):
         "twilio_sender": TWILIO_PHONE_NUMBER,
         "channels": [f"Twilio SMS Gateway ({TWILIO_PHONE_NUMBER})", "Citizen Live Portal"]
     }
+    _store_idempotency("alert_broadcast", dedup_key, payload)
+    return payload
 
 @app.post("/alerts/{alert_id}/verify")
 @app.patch("/alerts/{alert_id}")
@@ -1579,11 +1840,15 @@ def verify_alert(alert_id: str, req: AlertVerifyRequest):
 
 # --- SAFE PLACES & SHELTERS (FULL CRUD) ---
 @app.get("/shelters")
-def get_shelters(taluka: Optional[str] = None):
-    """Returns designated safe relief shelters and occupancy, filterable by taluka."""
-    if taluka:
-        return [s for s in SHELTERS_STORE if matches_taluka(s, taluka)]
-    return SHELTERS_STORE
+def get_shelters(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns designated safe relief shelters and occupancy, filterable by taluka with optional pagination."""
+    items = [s for s in SHELTERS_STORE if matches_taluka(s, taluka)] if taluka else SHELTERS_STORE
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/shelters")
 def create_safe_place(req: SafePlaceCreateRequest):
@@ -1684,11 +1949,15 @@ def delete_shelter(shelter_id: str):
 
 # --- RESOURCE TEAMS & ASSIGNMENT ---
 @app.get("/resources/teams")
-def get_resource_teams(taluka: Optional[str] = None):
+def get_resource_teams(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
     """Returns SDRF, NDRF, and emergency teams status, filterable by taluka."""
-    if taluka:
-        return [t for t in RESOURCE_TEAMS_STORE if matches_taluka(t, taluka)]
-    return RESOURCE_TEAMS_STORE
+    items = [t for t in RESOURCE_TEAMS_STORE if matches_taluka(t, taluka)] if taluka else RESOURCE_TEAMS_STORE
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/resources/dispatch")
 def dispatch_resource_team(req: ResourceDispatchRequest):
@@ -1734,15 +2003,27 @@ def update_resource_status(team_id: str, req: ResourceStatusUpdateRequest):
 
 # --- CITIZEN SOS INCIDENTS ---
 @app.get("/sos")
-def get_sos_incidents(taluka: Optional[str] = None):
-    """Returns SOS distress incidents, filterable by taluka."""
-    if taluka:
-        return [s for s in SOS_STORE if matches_taluka(s, taluka)]
-    return SOS_STORE
+def get_sos_incidents(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns SOS distress incidents, filterable by taluka with optional pagination."""
+    items = [s for s in SOS_STORE if matches_taluka(s, taluka)] if taluka else SOS_STORE
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/sos")
-def create_sos_incident(req: SOSCreateRequest):
-    """Citizens submit one-tap emergency distress signal with GPS and victim count."""
+def create_sos_incident(
+    req: SOSCreateRequest,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Citizens submit one-tap emergency distress signal with GPS, victim count, and idempotency key."""
+    dedup_key = req.client_request_id or x_idempotency_key
+    existing = _check_idempotency("sos", dedup_key)
+    if existing is not None:
+        return existing
+
     t_info = find_taluka(req.talukaId or req.taluka or "chiplun")
     taluka_name = t_info["name"] if t_info else (req.taluka or "Chiplun")
     taluka_id = t_info.get("id", taluka_name.lower()) if t_info else (req.talukaId or "chiplun").lower()
@@ -1750,6 +2031,7 @@ def create_sos_incident(req: SOSCreateRequest):
     new_id = f"SOS-{len(SOS_STORE) + 1:03d}"
     new_sos = {
         "id": new_id,
+        "client_request_id": dedup_key,
         "talukaId": taluka_id,
         "taluka": taluka_name,
         "lat": req.lat,
@@ -1767,7 +2049,9 @@ def create_sos_incident(req: SOSCreateRequest):
         "notes": "Incoming emergency distress signal"
     }
     SOS_STORE.insert(0, new_sos)
-    return {"success": True, "sos": new_sos}
+    payload = {"success": True, "sos": new_sos, "deduplicated": False}
+    _store_idempotency("sos", dedup_key, payload)
+    return payload
 
 @app.put("/sos/{sos_id}")
 def update_sos_incident(sos_id: str, req: SOSUpdateRequest):
@@ -1785,8 +2069,15 @@ def update_sos_incident(sos_id: str, req: SOSUpdateRequest):
 
 # --- LOST & FOUND ---
 @app.get("/lost-found")
-def get_lost_found(taluka: Optional[str] = None, category: Optional[str] = None, search: Optional[str] = None):
-    """Returns lost and found reports with filtering by taluka and category."""
+def get_lost_found(
+    response: Response,
+    taluka: Optional[str] = None,
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns lost and found reports with filtering by taluka, category, and optional pagination."""
     items = LOST_FOUND_STORE
     if taluka and taluka.lower() != "all":
         items = [i for i in items if matches_taluka(i, taluka)]
@@ -1801,11 +2092,19 @@ def get_lost_found(taluka: Optional[str] = None, category: Optional[str] = None,
                 s_low in i.get("location_details", "").lower()
             )
         ]
-    return items
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/lost-found")
-def create_lost_found_report(req: LostFoundCreateRequest):
-    """Allows citizens to post a missing person or item report."""
+def create_lost_found_report(
+    req: LostFoundCreateRequest,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Allows citizens to post a missing person or item report with idempotency support."""
+    dedup_key = req.client_request_id or x_idempotency_key
+    existing = _check_idempotency("lost_found", dedup_key)
+    if existing is not None:
+        return existing
+
     new_id = f"LF-{len(LOST_FOUND_STORE) + 1:03d}"
     t_info = find_taluka(req.talukaId or req.taluka)
     taluka_name = t_info["name"] if t_info else req.taluka
@@ -1813,6 +2112,7 @@ def create_lost_found_report(req: LostFoundCreateRequest):
 
     new_item = {
         "id": new_id,
+        "client_request_id": dedup_key,
         "talukaId": taluka_id,
         "taluka": taluka_name,
         "title": req.title,
@@ -1829,7 +2129,9 @@ def create_lost_found_report(req: LostFoundCreateRequest):
         "remarks": "Pending verification"
     }
     LOST_FOUND_STORE.insert(0, new_item)
-    return {"success": True, "item": new_item}
+    payload = {"success": True, "item": new_item, "deduplicated": False}
+    _store_idempotency("lost_found", dedup_key, payload)
+    return payload
 
 @app.put("/lost-found/{item_id}")
 def update_lost_found_status(item_id: str, req: LostFoundUpdateRequest):
@@ -1845,15 +2147,27 @@ def update_lost_found_status(item_id: str, req: LostFoundUpdateRequest):
 
 # --- DAMAGE PHOTOS & AUDIT ---
 @app.get("/damage-photos")
-def get_damage_photos(taluka: Optional[str] = None):
-    """Returns damage photos submitted for audit, filterable by taluka."""
-    if taluka:
-        return [p for p in DAMAGE_PHOTOS_STORE if matches_taluka(p, taluka)]
-    return DAMAGE_PHOTOS_STORE
+def get_damage_photos(
+    response: Response,
+    taluka: Optional[str] = None,
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns damage photos submitted for audit, filterable by taluka with optional pagination."""
+    items = [p for p in DAMAGE_PHOTOS_STORE if matches_taluka(p, taluka)] if taluka else DAMAGE_PHOTOS_STORE
+    return _paginate_list(items, response, limit=limit, offset=offset)
 
 @app.post("/damage-photos")
-def create_damage_photo(req: DamagePhotoCreateRequest):
-    """Citizens submit geotagged damage photos."""
+def create_damage_photo(
+    req: DamagePhotoCreateRequest,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Citizens submit geotagged damage photos with idempotency support."""
+    dedup_key = req.client_request_id or x_idempotency_key
+    existing = _check_idempotency("damage_photo", dedup_key)
+    if existing is not None:
+        return existing
+
     t_info = find_taluka(req.talukaId or req.taluka)
     taluka_name = t_info["name"] if t_info else req.taluka
     taluka_id = t_info.get("id", taluka_name.lower()) if t_info else "chiplun"
@@ -1861,6 +2175,7 @@ def create_damage_photo(req: DamagePhotoCreateRequest):
     new_id = f"DMG-{len(DAMAGE_PHOTOS_STORE) + 1:03d}"
     new_report = {
         "id": new_id,
+        "client_request_id": dedup_key,
         "talukaId": taluka_id,
         "taluka": taluka_name,
         "title": req.title,
@@ -1876,7 +2191,9 @@ def create_damage_photo(req: DamagePhotoCreateRequest):
         "auditRemarks": None
     }
     DAMAGE_PHOTOS_STORE.insert(0, new_report)
-    return {"success": True, "photo": new_report}
+    payload = {"success": True, "photo": new_report, "deduplicated": False}
+    _store_idempotency("damage_photo", dedup_key, payload)
+    return payload
 
 @app.put("/damage-photos/{photo_id}/verify")
 def verify_damage_photo(photo_id: str, req: DamagePhotoVerifyRequest):

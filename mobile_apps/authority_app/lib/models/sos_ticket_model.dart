@@ -37,4 +37,47 @@ class SosTicket {
       status: status ?? this.status,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'citizenName': citizenName,
+        'phone': phone,
+        'taluka': taluka,
+        'locationNote': locationNote,
+        'emergencyType': emergencyType,
+        'peopleCount': peopleCount,
+        'receivedAtLabel': receivedAtLabel,
+        'status': status.name,
+      };
+
+  factory SosTicket.fromJson(Map<String, dynamic> json) {
+    final rawStatus = (json['status'] ?? 'PENDING').toString().toUpperCase();
+    final status = switch (rawStatus) {
+      'DISPATCHED' => SosTicketStatus.dispatched,
+      'RESOLVED' => SosTicketStatus.resolved,
+      _ => SosTicketStatus.pending,
+    };
+    return SosTicket(
+      id: (json['id'] ?? '').toString(),
+      citizenName:
+          (json['citizenName'] ?? json['contact_name'] ?? 'Citizen').toString(),
+      phone:
+          (json['phone'] ?? json['contact_phone'] ?? 'Unavailable').toString(),
+      taluka: (json['taluka'] ?? 'Chiplun').toString(),
+      locationNote:
+          (json['locationNote'] ?? json['address_description'] ?? '')
+              .toString(),
+      emergencyType:
+          (json['emergencyType'] ?? json['water_level'] ?? 'SOS Distress')
+              .toString(),
+      peopleCount:
+          (json['peopleCount'] as num?)?.toInt() ??
+          (json['victim_count'] as num?)?.toInt() ??
+          1,
+      receivedAtLabel:
+          (json['receivedAtLabel'] ?? json['created_at'] ?? 'Recent')
+              .toString(),
+      status: status,
+    );
+  }
 }

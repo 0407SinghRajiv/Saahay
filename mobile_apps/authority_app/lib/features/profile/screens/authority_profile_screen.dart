@@ -111,7 +111,9 @@ class AuthorityProfileScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 20),
                 OutlinedButton.icon(
-                  onPressed: () {
+                  onPressed: () async {
+                    await provider.logoutAndClearCache();
+                    if (!context.mounted) return;
                     Navigator.of(context).pushNamedAndRemoveUntil(
                       AppRoutes.login,
                       (route) => false,

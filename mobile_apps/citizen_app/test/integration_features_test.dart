@@ -1,3 +1,4 @@
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -60,7 +61,11 @@ class _FakeSafeZoneRepository implements SafeZoneRepository {
   List<SafeZone> zones;
 
   @override
-  Future<List<SafeZone>> fetchActiveShelters({String? taluka}) async {
+  Future<List<SafeZone>> fetchActiveShelters({
+    String? taluka,
+    int limit = 100,
+    int offset = 0,
+  }) async {
     return zones;
   }
 
@@ -91,7 +96,11 @@ class _FakeIncidentRepository implements IncidentRepository {
   int submitCount = 0;
 
   @override
-  Future<List<IncidentReport>> fetchMyIncidents({required String userId}) async {
+  Future<List<IncidentReport>> fetchMyIncidents({
+    required String userId,
+    int limit = 40,
+    int offset = 0,
+  }) async {
     return reports.where((r) => r.userId == userId).toList();
   }
 
@@ -107,6 +116,7 @@ class _FakeIncidentRepository implements IncidentRepository {
     required String location,
     required CapturedEvidencePhoto evidencePhoto,
     String supportingInfo = '',
+    String? clientRequestId,
   }) async {
     submitCount++;
     final created = IncidentReport(
@@ -157,6 +167,8 @@ class _FakeLostFoundRepository implements LostFoundRepository {
     String status = '',
     String search = '',
     String userId = '',
+    int limit = 50,
+    int offset = 0,
   }) async {
     return List.of(items);
   }
@@ -173,10 +185,11 @@ class _FakeLostFoundRepository implements LostFoundRepository {
     required String contactName,
     required String contactPhone,
     required String contactPreference,
-    required String taluka,
+    String taluka = '',
     Uint8List? imageBytes,
     String? imageFileName,
     String? imageMimeType,
+    String? clientRequestId,
   }) async {
     final created = LostFoundEntry(
       id: 'lf-${items.length + 1}',

@@ -3,12 +3,14 @@ import 'package:provider/provider.dart';
 
 import '../../../core/camera/camera_capture_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../core/offline/sync_queue_models.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../features/incidents/data/repositories/incident_repository.dart';
 import '../../../models/incident_report_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
 
@@ -39,6 +41,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   bool _submitting = false;
   String? _formError;
   String? _lastReferenceId;
+  bool _lastQueuedOffline = false;
 
   @override
   void initState() {
@@ -107,6 +110,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
     setState(() {
       _formError = null;
       _lastReferenceId = null;
+      _lastQueuedOffline = false;
     });
 
     if (!(_formKey.currentState?.validate() ?? false)) return;
@@ -152,16 +156,20 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       _locationController.clear();
       _descriptionController.clear();
       _supportingInfoController.clear();
+      final queuedOffline = created.status == 'pending_sync';
       setState(() {
         _capturedPhoto = null;
         _submitting = false;
         _lastReferenceId = created.displayReference;
+        _lastQueuedOffline = queuedOffline;
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Incident submitted! Reference ID: ${created.displayReference}',
+            queuedOffline
+                ? 'Saved offline! Your geo-tagged incident & photo will auto-sync when online.'
+                : 'Incident submitted! Reference ID: ${created.displayReference}',
           ),
         ),
       );
@@ -222,6 +230,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
     final reports = provider.incidents;
+    final pendingOps = provider.pendingIncidentOps;
 
     return Scaffold(
       appBar: AppBar(
@@ -246,6 +255,16 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  OfflineSyncBanner(
+                    networkStatus: provider.networkStatus,
+                    isSyncing: provider.isBackgroundSyncing,
+                    pendingCount: provider.pendingSyncCount,
+                    failedCount: provider.failedSyncCount,
+                    lastSyncAt:
+                        provider.incidentsSyncedAt ?? provider.lastSyncAt,
+                    isShowingCachedData: provider.isIncidentsCached,
+                    onRetrySync: provider.syncPendingNow,
+                  ),
                   Card(
                     child: Padding(
                       padding: const EdgeInsets.all(20),
@@ -268,26 +287,36 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                               Container(
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
-                                  color: AppColors.safeGreenSoft,
+                                  color: _lastQueuedOffline
+                                      ? AppColors.warningOrangeSoft
+                                      : AppColors.safeGreenSoft,
                                   borderRadius: BorderRadius.circular(
                                     AppTheme.radiusControl,
                                   ),
                                   border: Border.all(
-                                    color: AppColors.safeGreen
+                                    color: (_lastQueuedOffline
+                                            ? AppColors.warningOrange
+                                            : AppColors.safeGreen)
                                         .withValues(alpha: 0.35),
                                   ),
                                 ),
                                 child: Row(
                                   children: [
-                                    const Icon(
-                                      Icons.check_circle_outline_rounded,
-                                      color: AppColors.safeGreen,
+                                    Icon(
+                                      _lastQueuedOffline
+                                          ? Icons.schedule_send_rounded
+                                          : Icons.check_circle_outline_rounded,
+                                      color: _lastQueuedOffline
+                                          ? AppColors.warningOrange
+                                          : AppColors.safeGreen,
                                       size: 20,
                                     ),
                                     const SizedBox(width: 10),
                                     Expanded(
                                       child: Text(
-                                        'Report submitted! Reference ID: $_lastReferenceId. Status updates will appear below.',
+                                        _lastQueuedOffline
+                                            ? 'Saved offline ($_lastReferenceId). Photo & GPS preserved locally and queued for auto-sync.'
+                                            : 'Report submitted! Reference ID: $_lastReferenceId. Status updates will appear below.',
                                         style: Theme.of(context)
                                             .textTheme
                                             .bodySmall
@@ -503,15 +532,34 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                             : 'Refresh',
                     onActionTap: () => provider.loadIncidents(force: true),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
+                  SyncTimestampChip(
+                    syncedAt: provider.incidentsSyncedAt,
+                    isCached: provider.isIncidentsCached,
+                    isSyncing: provider.incidentsState == DataLoadState.loading,
+                  ),
+                  const SizedBox(height: 4),
+                  if (pendingOps.isNotEmpty) ...[
+                    ...pendingOps.map(
+                      (op) => _PendingIncidentCard(
+                        op: op,
+                        onRetry: () =>
+                            provider.retryQueuedOperation(op.requestId),
+                        onRemove: () =>
+                            provider.removeQueuedOperation(op.requestId),
+                      ),
+                    ),
+                  ],
                   if (provider.incidentsState == DataLoadState.loading &&
-                      reports.isEmpty)
+                      reports.isEmpty &&
+                      pendingOps.isEmpty)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 28),
                       child: Center(child: CircularProgressIndicator()),
                     )
                   else if (provider.incidentsState == DataLoadState.error &&
-                      reports.isEmpty)
+                      reports.isEmpty &&
+                      pendingOps.isEmpty)
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(20),
@@ -532,7 +580,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                         ),
                       ),
                     )
-                  else if (reports.isEmpty)
+                  else if (reports.isEmpty && pendingOps.isEmpty)
                     Card(
                       child: Padding(
                         padding: const EdgeInsets.all(24),
@@ -882,6 +930,120 @@ class _IncidentHistoryCard extends StatelessWidget {
                       ],
                     ],
                   ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PendingIncidentCard extends StatelessWidget {
+  const _PendingIncidentCard({
+    required this.op,
+    required this.onRetry,
+    required this.onRemove,
+  });
+
+  final QueuedSyncOperation op;
+  final VoidCallback onRetry;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = op.payload;
+    final isSyncing = op.status == QueuedOperationStatus.syncing;
+    final isFailed = op.status == QueuedOperationStatus.failed;
+    final badgeLabel = isSyncing
+        ? 'Syncing...'
+        : (isFailed ? 'Sync Failed' : 'Saved Offline • Pending Sync');
+    final badgeColor = isFailed
+        ? AppColors.emergencyRed
+        : (isSyncing ? AppColors.primaryBlue : AppColors.warningOrange);
+    final badgeBg = isFailed
+        ? AppColors.emergencyRedSoft
+        : (isSyncing ? AppColors.primaryBlueSoft : AppColors.warningOrangeSoft);
+
+    final lat = (p['latitude'] as num?)?.toDouble();
+    final lng = (p['longitude'] as num?)?.toDouble();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  StatusBadge(
+                    label: badgeLabel,
+                    color: badgeColor,
+                    backgroundColor: badgeBg,
+                    showDot: true,
+                  ),
+                  const Spacer(),
+                  if (!isSyncing)
+                    IconButton(
+                      tooltip: 'Discard queued report',
+                      onPressed: onRemove,
+                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                (p['title'] ?? p['category'] ?? 'Incident Report').toString(),
+                style: Theme.of(context)
+                    .textTheme
+                    .titleSmall
+                    ?.copyWith(color: AppColors.primaryNavy),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '${p['category'] ?? ''} • ${p['severity'] ?? ''} • ${p['taluka'] ?? ''}',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppColors.primaryBlue,
+                      fontWeight: FontWeight.w500,
+                    ),
+              ),
+              if (lat != null && lng != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  'GPS preserved: ${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}',
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: AppColors.textMuted),
+                ),
+              ],
+              if ((p['description'] ?? '').toString().isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(p['description'].toString()),
+              ],
+              if (op.lastError != null && op.lastError!.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  op.lastError!,
+                  style: Theme.of(context)
+                      .textTheme
+                      .labelSmall
+                      ?.copyWith(color: AppColors.emergencyRed),
+                ),
+              ],
+              if (!isSyncing) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: onRetry,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  icon: const Icon(Icons.sync_rounded, size: 16),
+                  label: const Text('Retry Sync'),
                 ),
               ],
             ],

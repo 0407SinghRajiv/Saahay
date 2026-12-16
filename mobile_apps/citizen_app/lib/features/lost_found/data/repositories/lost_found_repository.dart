@@ -15,6 +15,8 @@ abstract class LostFoundRepository {
     String status = '',
     String search = '',
     String userId = '',
+    int limit = 50,
+    int offset = 0,
   });
 
   Future<LostFoundEntry> createReport({
@@ -32,6 +34,7 @@ abstract class LostFoundRepository {
     Uint8List? imageBytes,
     String? imageFileName,
     String? imageMimeType,
+    String? clientRequestId,
   });
 
   Future<void> deleteReport({
@@ -69,6 +72,8 @@ class SupabaseLostFoundRepository implements LostFoundRepository {
     String status = '',
     String search = '',
     String userId = '',
+    int limit = 50,
+    int offset = 0,
   }) async {
     var query = _client.from('lost_found').select('*');
 
@@ -94,8 +99,12 @@ class SupabaseLostFoundRepository implements LostFoundRepository {
       );
     }
 
+    final safeLimit = limit.clamp(1, 100);
+    final safeOffset = offset < 0 ? 0 : offset;
+
     final rows = await query
         .order('created_at', ascending: false)
+        .range(safeOffset, safeOffset + safeLimit - 1)
         .timeout(AppConfig.requestTimeout);
 
     return (rows as List<dynamic>)
@@ -120,6 +129,7 @@ class SupabaseLostFoundRepository implements LostFoundRepository {
     Uint8List? imageBytes,
     String? imageFileName,
     String? imageMimeType,
+    String? clientRequestId,
   }) async {
     if (userId.trim().isEmpty) {
       throw StateError('You must be signed in as a Citizen to file a report.');
@@ -199,17 +209,37 @@ class SupabaseLostFoundRepository implements LostFoundRepository {
       'taluka': taluka.trim().isEmpty ? 'Chiplun' : taluka.trim(),
       'created_at': nowIso,
       'updated_at': nowIso,
+      if (clientRequestId != null && clientRequestId.trim().isNotEmpty)
+        'client_request_id': clientRequestId.trim(),
     };
 
     try {
-      final inserted = await _client
-          .from('lost_found')
-          .insert(payload)
-          .select()
-          .single()
-          .timeout(AppConfig.requestTimeout);
+      try {
+        final inserted = await _client
+            .from('lost_found')
+            .insert(payload)
+            .select()
+            .single()
+            .timeout(AppConfig.requestTimeout);
 
-      return LostFoundEntry.fromSupabase(inserted);
+        return LostFoundEntry.fromSupabase(inserted);
+      } on PostgrestException catch (pgErr) {
+        if (pgErr.code == '23505' &&
+            clientRequestId != null &&
+            clientRequestId.trim().isNotEmpty) {
+          final existing = await _client
+              .from('lost_found')
+              .select()
+              .eq('user_id', userId)
+              .eq('client_request_id', clientRequestId.trim())
+              .maybeSingle()
+              .timeout(AppConfig.requestTimeout);
+          if (existing != null) {
+            return LostFoundEntry.fromSupabase(existing);
+          }
+        }
+        rethrow;
+      }
     } catch (err) {
       if (uploadedFilePath != null) {
         try {

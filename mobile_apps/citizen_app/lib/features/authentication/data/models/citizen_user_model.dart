@@ -91,4 +91,28 @@ class CitizenUser {
       emailConfirmed: user.emailConfirmedAt != null,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'email': email,
+        'fullName': fullName,
+        'phone': phone,
+        'taluka': taluka,
+        'role': role,
+        'shopName': shopName,
+        'emailConfirmed': emailConfirmed,
+      };
+
+  factory CitizenUser.fromJson(Map<String, dynamic> json) {
+    return CitizenUser(
+      id: (json['id'] ?? '').toString(),
+      email: (json['email'] ?? '').toString(),
+      fullName: (json['fullName'] ?? '').toString(),
+      phone: (json['phone'] ?? '').toString(),
+      taluka: (json['taluka'] ?? 'Chiplun').toString(),
+      role: (json['role'] ?? 'resident').toString(),
+      shopName: (json['shopName'] ?? '').toString(),
+      emailConfirmed: json['emailConfirmed'] == true,
+    );
+  }
 }

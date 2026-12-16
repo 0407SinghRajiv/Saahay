@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 /// Weather forecast point returned by `GET /weather/{taluka}`.
 class HourlyForecastPoint {
   const HourlyForecastPoint({
@@ -41,6 +43,7 @@ class TalukaWeather {
     required this.windSpeedKmh,
     required this.observationTime,
     required this.fetchedAt,
+    this.feelsLikeC,
     this.conditionOverride,
     this.forecast72h = const [],
     this.isCached = false,
@@ -55,9 +58,21 @@ class TalukaWeather {
   final double windSpeedKmh;
   final String observationTime;
   final DateTime? fetchedAt;
+  final double? feelsLikeC;
   final String? conditionOverride;
   final List<HourlyForecastPoint> forecast72h;
   final bool isCached;
+
+  /// Apparent ("Feels like") temperature from backend if provided, or
+  /// deterministic Steadman apparent temperature derived from live T/RH/Wind.
+  double get resolvedFeelsLikeC {
+    if (feelsLikeC != null) return feelsLikeC!;
+    final e = (humidityPercent / 100.0) *
+        6.105 *
+        math.exp((17.27 * temperatureC) / (237.7 + temperatureC));
+    final windMs = windSpeedKmh / 3.6;
+    return temperatureC + 0.33 * e - 0.70 * windMs - 4.00;
+  }
 
   /// Human-readable condition derived from live rainfall & humidity measurements
   /// when the backend doesn't return an explicit `condition` label.
@@ -83,6 +98,7 @@ class TalukaWeather {
       windSpeedKmh: windSpeedKmh,
       observationTime: observationTime,
       fetchedAt: fetchedAt,
+      feelsLikeC: feelsLikeC,
       conditionOverride: conditionOverride,
       forecast72h: forecast72h,
       isCached: isCached ?? this.isCached,
@@ -96,6 +112,8 @@ class TalukaWeather {
   }) {
     final current = (json['current'] as Map<String, dynamic>?) ?? const {};
     final rawForecast = (json['forecast_72h'] as List<dynamic>?) ?? const [];
+    final rawFeelsLike =
+        current['feels_like'] ?? current['apparent_temperature'];
 
     return TalukaWeather(
       taluka: (json['taluka'] ?? '').toString(),
@@ -106,6 +124,8 @@ class TalukaWeather {
       rainfall24hMm: _toDouble(current['rainfall_24h'] ?? current['rainfall']),
       windSpeedKmh: _toDouble(current['wind_speed']),
       observationTime: (current['time'] ?? '').toString(),
+      feelsLikeC:
+          rawFeelsLike != null ? _toDouble(rawFeelsLike) : null,
       conditionOverride: current['condition']?.toString(),
       fetchedAt: isCached ? fetchedAt : (fetchedAt ?? DateTime.now()),
       forecast72h: rawForecast
@@ -127,6 +147,7 @@ class TalukaWeather {
           'rainfall_24h': rainfall24hMm,
           'wind_speed': windSpeedKmh,
           'time': observationTime,
+          if (feelsLikeC != null) 'feels_like': feelsLikeC,
           if (conditionOverride != null) 'condition': conditionOverride,
         },
         'forecast_72h': forecast72h.map((e) => e.toJson()).toList(),

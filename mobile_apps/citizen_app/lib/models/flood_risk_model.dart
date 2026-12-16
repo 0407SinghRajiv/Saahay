@@ -1,15 +1,26 @@
-/// Four-tier flood risk classification aligned with backend GloFAS & ML outputs.
+/// Five-tier flood risk classification aligned with backend GloFAS & ML outputs,
+/// including an honest [insufficientData] state when telemetry is unavailable.
 enum FloodRiskLevel {
   low,
   moderate,
   high,
-  critical;
+  critical,
+  insufficientData;
 
   String get label => switch (this) {
         FloodRiskLevel.low => 'Low',
         FloodRiskLevel.moderate => 'Moderate',
         FloodRiskLevel.high => 'High',
-        FloodRiskLevel.critical => 'Critical',
+        FloodRiskLevel.critical => 'Severe',
+        FloodRiskLevel.insufficientData => 'Insufficient Data',
+      };
+
+  String get dashboardHeadline => switch (this) {
+        FloodRiskLevel.low => 'LOW RISK',
+        FloodRiskLevel.moderate => 'MODERATE RISK',
+        FloodRiskLevel.high => 'HIGH RISK',
+        FloodRiskLevel.critical => 'SEVERE RISK',
+        FloodRiskLevel.insufficientData => 'INSUFFICIENT DATA',
       };
 }
 
@@ -67,6 +78,8 @@ class RiverTelemetry {
     this.peakForecastDischargeM3s = 0,
     this.peakForecastDate = '',
     this.forecast7Days = const [],
+    this.hasDischargeMeasurement = true,
+    this.hasVerifiedThresholds = true,
   });
 
   final String taluka;
@@ -85,23 +98,33 @@ class RiverTelemetry {
   final double peakForecastDischargeM3s;
   final String peakForecastDate;
   final List<RiverForecastDay> forecast7Days;
+  final bool hasDischargeMeasurement;
+  final bool hasVerifiedThresholds;
 
   factory RiverTelemetry.fromJson(Map<String, dynamic> json) {
     final rawForecast = (json['forecast_7days'] as List<dynamic>?) ?? const [];
     final parsedUpdated = DateTime.tryParse(
       (json['last_updated'] ?? '').toString(),
     );
+    final rawDischarge = json['current_peak_discharge'];
+    final rawWarn = json['warning_threshold_m3s'];
+    final rawDanger = json['danger_threshold_m3s'];
+    final warnVal = _toDouble(rawWarn, fallback: 0);
+    final dangerVal = _toDouble(rawDanger, fallback: 0);
+    final hasDischarge = rawDischarge != null &&
+        (rawDischarge is num || double.tryParse(rawDischarge.toString()) != null);
+    final hasThresholds = warnVal > 0 && dangerVal > 0;
 
     return RiverTelemetry(
       taluka: (json['taluka'] ?? '').toString(),
       riverBasin: (json['river_basin'] ?? '').toString(),
       description: (json['description'] ?? '').toString(),
-      currentPeakDischargeM3s: _toDouble(json['current_peak_discharge']),
+      currentPeakDischargeM3s: _toDouble(rawDischarge),
       currentLitersPerSec: _toInt(json['current_liters_per_sec']),
       currentStatus: (json['current_status'] ?? 'NORMAL').toString().toUpperCase(),
       maxRiskLevel: (json['max_risk_level'] ?? 'NORMAL').toString().toUpperCase(),
-      warningThresholdM3s: _toDouble(json['warning_threshold_m3s'], fallback: 45),
-      dangerThresholdM3s: _toDouble(json['danger_threshold_m3s'], fallback: 100),
+      warningThresholdM3s: warnVal,
+      dangerThresholdM3s: dangerVal,
       dangerPercentage: _toDouble(json['danger_percentage']),
       provider: (json['provider'] ?? 'ECMWF GloFAS').toString(),
       lastUpdated: parsedUpdated,
@@ -112,6 +135,8 @@ class RiverTelemetry {
           .whereType<Map<String, dynamic>>()
           .map(RiverForecastDay.fromJson)
           .toList(),
+      hasDischargeMeasurement: hasDischarge,
+      hasVerifiedThresholds: hasThresholds,
     );
   }
 
@@ -178,22 +203,51 @@ class CombinedFloodRisk {
 
   bool get hasAnyData => riverTelemetry != null || mlPrediction != null;
 
+  bool get hasVerifiedRiverData =>
+      riverTelemetry != null && riverTelemetry!.hasDischargeMeasurement;
+
+  bool get isAiPredictionOnly =>
+      !hasVerifiedRiverData && mlPrediction != null;
+
+  String get sourceAttribution {
+    if (hasVerifiedRiverData && mlPrediction != null) {
+      return 'ECMWF GloFAS Telemetry • AI Risk Model';
+    }
+    if (hasVerifiedRiverData) {
+      return 'Official GloFAS River Telemetry';
+    }
+    if (mlPrediction != null) {
+      return 'AI Risk Prediction (River Gauge Unavailable)';
+    }
+    return 'River & Prediction Data Unavailable';
+  }
+
   /// Maps exact backend status strings directly to [FloodRiskLevel]
-  /// without arbitrary frontend heuristics.
+  /// without arbitrary frontend heuristics. Never returns LOW RISK if
+  /// essential data is unavailable.
   FloodRiskLevel get resolvedRiskLevel {
-    final riverStatus = riverTelemetry?.currentStatus ?? '';
+    if (!hasVerifiedRiverData && mlPrediction == null) {
+      return FloodRiskLevel.insufficientData;
+    }
+
+    final riverStatus = hasVerifiedRiverData
+        ? (riverTelemetry?.currentStatus ?? '')
+        : '';
     final mlLevel = (mlPrediction?.riskLevel ?? '').toLowerCase();
 
-    if (riverStatus == 'DANGER') return FloodRiskLevel.critical;
-    if (mlLevel == 'high' || mlLevel == 'critical') {
-      return mlLevel == 'critical'
-          ? FloodRiskLevel.critical
-          : FloodRiskLevel.high;
+    if (riverStatus == 'DANGER' || mlLevel == 'critical' || mlLevel == 'severe') {
+      return FloodRiskLevel.critical;
+    }
+    if (mlLevel == 'high') {
+      return FloodRiskLevel.high;
     }
     if (riverStatus == 'WARNING' || mlLevel == 'medium' || mlLevel == 'moderate') {
       return FloodRiskLevel.moderate;
     }
-    return FloodRiskLevel.low;
+    if (hasVerifiedRiverData || mlLevel == 'low') {
+      return FloodRiskLevel.low;
+    }
+    return FloodRiskLevel.insufficientData;
   }
 
   String get statusSummary {
@@ -202,6 +256,8 @@ class CombinedFloodRisk {
       FloodRiskLevel.moderate => 'Elevated river level or moderate flood watch',
       FloodRiskLevel.high => 'High flood likelihood in catchment',
       FloodRiskLevel.critical => 'Danger threshold exceeded in river basin',
+      FloodRiskLevel.insufficientData =>
+        'Essential river telemetry or flood prediction data is unavailable',
     };
   }
 

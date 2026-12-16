@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sahaay_citizen/app.dart';
 import 'package:sahaay_citizen/core/config/app_config.dart';
 import 'package:sahaay_citizen/core/constants/app_constants.dart';
@@ -108,6 +109,10 @@ void main() {
     GoogleFonts.config.allowRuntimeFetching = false;
   });
 
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
   testWidgets('Citizen App phone layout, branding, login, and logout smoke test',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -146,14 +151,14 @@ void main() {
     await tester.tap(find.text('Sign In'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Need Immediate Rescue?'), findsOneWidget);
+    expect(find.text('River Level Trend'), findsOneWidget);
     expect(find.text('Emergency Quick Actions'), findsOneWidget);
 
     await tester.tap(find.text('Safe Zones'));
     await tester.pumpAndSettle();
     expect(find.text('Nearby Safe Zones'), findsOneWidget);
 
-    await tester.tap(find.text('Disaster Map').last);
+    await tester.tap(find.text('Map').last);
     await tester.pumpAndSettle();
     expect(find.text('Monitored Talukas & River Basins'), findsOneWidget);
 
@@ -231,7 +236,7 @@ void main() {
     );
 
     await tester.pumpAndSettle();
-    expect(find.text('Need Immediate Rescue?'), findsOneWidget);
+    expect(find.text('Emergency Quick Actions'), findsOneWidget);
     expect(find.text('Welcome Back'), findsNothing);
   });
 
@@ -257,7 +262,7 @@ void main() {
     );
 
     await tester.pumpAndSettle();
-    expect(find.text('Need Immediate Rescue?'), findsOneWidget);
+    expect(find.text('Emergency Quick Actions'), findsOneWidget);
     expect(find.text('Welcome Back'), findsNothing);
   });
 
@@ -304,8 +309,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Dashboard Weather & Flood Watch, Quick Actions, and Safety Tips
-    expect(find.text('Weather & Flood Watch'), findsOneWidget);
+    // Dashboard River Level Trend, Quick Actions, and Safety Tips
+    expect(find.text('River Level Trend'), findsOneWidget);
     expect(find.text('Emergency Quick Actions'), findsOneWidget);
     expect(find.text('Stay Safe, Stay Prepared'), findsOneWidget);
 
@@ -317,8 +322,8 @@ void main() {
     await tester.tap(find.byIcon(Icons.arrow_back));
     await tester.pumpAndSettle();
 
-    // SOS quick action & dispatch preview dialog
-    final sosAction = find.widgetWithText(FilledButton, 'SOS Emergency');
+    // SOS quick action & confirmation dialog
+    final sosAction = find.text('SOS');
     await tester.ensureVisible(sosAction);
     await tester.tap(sosAction);
     await tester.pumpAndSettle();
@@ -327,8 +332,8 @@ void main() {
     await tester.ensureVisible(sosButton);
     await tester.tap(sosButton);
     await tester.pumpAndSettle();
-    expect(find.text('SOS Dispatch Preview'), findsOneWidget);
-    await tester.tap(find.text('Close'));
+    expect(find.text('Confirm Emergency SOS'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     await tester.tap(find.byIcon(Icons.arrow_back));
     await tester.pumpAndSettle();
@@ -347,7 +352,7 @@ void main() {
     expect(find.text('New Incident Report'), findsOneWidget);
 
     // Disaster Map tab
-    await tester.tap(find.text('Disaster Map'));
+    await tester.tap(find.text('Map'));
     await tester.pumpAndSettle();
     expect(find.text('Monitored Talukas & River Basins'), findsOneWidget);
   });
@@ -375,7 +380,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(SplashScreen), findsNothing);
-    expect(find.text('Weather & Flood Watch'), findsOneWidget);
+    expect(find.text('River Level Trend'), findsOneWidget);
     expect(find.text('Ramesh Kadam'), findsOneWidget);
   });
 }

@@ -16,7 +16,7 @@ import 'citizen_dashboard_screen.dart';
 ///
 /// Tabs:
 /// 0. Home
-/// 1. Disaster Map
+/// 1. Map
 /// 2. Report
 /// 3. Safe Zones
 /// 4. Profile
@@ -37,9 +37,9 @@ class _CitizenShellScreenState extends State<CitizenShellScreen> {
       label: 'Home',
     ),
     _NavItem(
-      icon: Icons.map_outlined,
-      activeIcon: Icons.map_rounded,
-      label: 'Disaster Map',
+      icon: Icons.location_on_outlined,
+      activeIcon: Icons.location_on_rounded,
+      label: 'Map',
     ),
     _NavItem(
       icon: Icons.add_circle_outline_rounded,
@@ -91,8 +91,6 @@ class _CitizenShellScreenState extends State<CitizenShellScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Select only currentTabIndex so weather/alerts/location updates do not
-    // rebuild the navigation shell and inactive tabs unnecessarily.
     final currentIndex = context
         .select<CitizenAppProvider, int>((p) => p.currentTabIndex)
         .clamp(0, _items.length - 1);
@@ -143,7 +141,7 @@ class _CitizenShellScreenState extends State<CitizenShellScreen> {
                       selectedIcon: Icon(
                         item.activeIcon,
                         size: 22,
-                        color: AppColors.primaryNavy,
+                        color: AppColors.primaryBlue,
                       ),
                       label: Text(item.label),
                     ),
@@ -199,11 +197,18 @@ class _PolishedBottomBar extends StatelessWidget {
         border: Border(
           top: BorderSide(color: AppColors.border, width: 1),
         ),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x0F102A43),
+            blurRadius: 12,
+            offset: Offset(0, -3),
+          ),
+        ],
       ),
       child: SafeArea(
         top: false,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 64),
+          constraints: const BoxConstraints(minHeight: 62),
           child: Row(
             children: List.generate(items.length, (index) {
               final item = items[index];
@@ -236,7 +241,7 @@ class _BottomNavButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = selected ? AppColors.primaryNavy : AppColors.textMuted;
+    final color = selected ? AppColors.primaryBlue : AppColors.textMuted;
 
     return Semantics(
       selected: selected,
@@ -247,7 +252,7 @@ class _BottomNavButton extends StatelessWidget {
         splashColor: AppColors.primaryBlueSoft.withValues(alpha: 0.5),
         highlightColor: Colors.transparent,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
@@ -255,7 +260,7 @@ class _BottomNavButton extends StatelessWidget {
               AnimatedContainer(
                 duration: AppMotion.fast,
                 curve: AppMotion.easeOut,
-                width: 48,
+                width: 46,
                 height: 28,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
@@ -266,11 +271,11 @@ class _BottomNavButton extends StatelessWidget {
                 ),
                 child: Icon(
                   selected ? item.activeIcon : item.icon,
-                  size: 20,
-                  color: selected ? AppColors.primaryNavy : color,
+                  size: 21,
+                  color: color,
                 ),
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 3),
               Text(
                 item.label,
                 maxLines: 1,
@@ -279,7 +284,7 @@ class _BottomNavButton extends StatelessWidget {
                 style: Theme.of(context).textTheme.labelSmall!.copyWith(
                       fontSize: 11,
                       height: 1.2,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                       color: color,
                     ),
               ),

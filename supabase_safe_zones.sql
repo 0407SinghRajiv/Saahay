@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS public.safe_zones (
 -- 2. CREATE INDEXES FOR RAPID SPATIAL & STATUS FILTERING
 CREATE INDEX IF NOT EXISTS idx_safe_zones_taluka ON public.safe_zones(taluka);
 CREATE INDEX IF NOT EXISTS idx_safe_zones_status ON public.safe_zones(status);
+CREATE INDEX IF NOT EXISTS idx_safe_zones_status_taluka_created ON public.safe_zones(status, taluka, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_safe_zones_priority ON public.safe_zones(priority);
 CREATE INDEX IF NOT EXISTS idx_safe_zones_type ON public.safe_zones(zone_type);
 CREATE INDEX IF NOT EXISTS idx_safe_zones_lat_long ON public.safe_zones(latitude, longitude);

@@ -117,4 +117,25 @@ class LostFoundEntry {
       updatedAt: updatedAt,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'user_id': userId,
+        'type': typeDbValue,
+        'title': title,
+        'description': description,
+        'category': category,
+        'location': location,
+        'incident_date': incidentDate,
+        'taluka': taluka,
+        'status': status,
+        'contact_name': contactName,
+        'contact_phone': contactPhone,
+        'contact_preference': contactPreference,
+        'image_url': imageUrl,
+        'image_path': imagePath,
+        'remarks': remarks,
+        if (createdAt != null) 'created_at': createdAt!.toIso8601String(),
+        if (updatedAt != null) 'updated_at': updatedAt!.toIso8601String(),
+      };
 }

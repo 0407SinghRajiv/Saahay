@@ -11,6 +11,7 @@ import '../../../core/utils/geo_utils.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../models/safe_zone_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
 
@@ -219,6 +220,19 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  OfflineSyncBanner(
+                    networkStatus: provider.networkStatus,
+                    isSyncing: provider.isBackgroundSyncing,
+                    pendingCount: provider.pendingSyncCount,
+                    failedCount: provider.failedSyncCount,
+                    lastSyncAt:
+                        provider.mapOverviewSyncedAt ?? provider.lastSyncAt,
+                    isShowingCachedData: provider.isMapOverviewCached,
+                    onRetrySync: () {
+                      provider.loadMapOverview(force: true);
+                      provider.loadShelters(force: true);
+                    },
+                  ),
                   Card(
                     clipBehavior: Clip.antiAlias,
                     child: Column(
