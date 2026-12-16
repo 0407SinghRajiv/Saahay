@@ -169,6 +169,7 @@ void main() {
     email: 'asha@example.com',
     phone: '9876543210',
     taluka: 'Chiplun',
+    role: 'Resident',
   );
 
   final photo = CapturedEvidencePhoto(

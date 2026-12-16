@@ -9,6 +9,7 @@ import '../core/network/secure_http_client.dart';
 import '../core/utils/geo_utils.dart';
 import '../models/alert_model.dart';
 import '../models/flood_risk_model.dart';
+import '../models/incident_report_model.dart';
 import '../models/safe_zone_model.dart';
 import '../models/weather_model.dart';
 
