@@ -16,12 +16,11 @@ class ConnectivityService extends ChangeNotifier {
   ConnectivityService({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
-    Future<bool> Function()? reachabilityProbe,
+    this._reachabilityProbe,
     DateTime Function()? clock,
     bool initialOnline = true,
   })  : _methodChannel = methodChannel ?? const MethodChannel(_methodName),
         _eventChannel = eventChannel ?? const EventChannel(_eventName),
-        _reachabilityProbe = reachabilityProbe,
         _clock = clock ?? DateTime.now,
         _status = initialOnline ? NetworkStatus.online : NetworkStatus.offline;
 

@@ -339,12 +339,14 @@ class RiverTrendChartCanvas extends StatefulWidget {
     required this.warningThresholdM3s,
     required this.dangerThresholdM3s,
     required this.showThresholds,
+    this.customLabels,
   });
 
   final List<RiverForecastDay> points;
   final double warningThresholdM3s;
   final double dangerThresholdM3s;
   final bool showThresholds;
+  final List<String>? customLabels;
 
   @override
   State<RiverTrendChartCanvas> createState() => _RiverTrendChartCanvasState();
@@ -443,8 +445,11 @@ class _RiverTrendChartCanvasState extends State<RiverTrendChartCanvas> {
                   i == widget.points.length - 1 ||
                   i.isEven;
               final isSelected = i == safeIdx;
+              final labelText = (widget.customLabels != null && i < widget.customLabels!.length)
+                  ? widget.customLabels![i]
+                  : _shortLabel(widget.points[i].date);
               return Text(
-                show ? _shortLabel(widget.points[i].date) : '',
+                show ? labelText : '',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       fontSize: 10.5,
                       fontWeight:
@@ -578,11 +583,8 @@ class _RiverTrendPainter extends CustomPainter {
 
     if (coords.isEmpty) return;
 
-    final linePath = Path();
-    if (coords.length == 1) {
-      linePath.moveTo(plotRect.left, coords.first.dy);
-      linePath.lineTo(plotRect.right, coords.first.dy);
-    } else {
+    if (coords.length > 1) {
+      final linePath = Path();
       linePath.moveTo(coords.first.dx, coords.first.dy);
       for (var i = 0; i < coords.length - 1; i++) {
         final p0 = coords[i];
@@ -590,36 +592,35 @@ class _RiverTrendPainter extends CustomPainter {
         final cx = (p0.dx + p1.dx) / 2;
         linePath.cubicTo(cx, p0.dy, cx, p1.dy, p1.dx, p1.dy);
       }
+
+      final fillPath = Path.from(linePath)
+        ..lineTo(coords.last.dx, plotRect.bottom)
+        ..lineTo(coords.first.dx, plotRect.bottom)
+        ..close();
+
+      final fillPaint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            AppColors.primaryBlue.withValues(alpha: 0.22),
+            AppColors.primaryBlue.withValues(alpha: 0.02),
+          ],
+        ).createShader(plotRect);
+      canvas.drawPath(fillPath, fillPaint);
+
+      final strokePaint = Paint()
+        ..color = AppColors.primaryBlue
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round;
+      canvas.drawPath(linePath, strokePaint);
     }
 
-    final fillPath = Path.from(linePath)
-      ..lineTo(
-        coords.length == 1 ? plotRect.right : coords.last.dx,
-        plotRect.bottom,
-      )
-      ..lineTo(
-        coords.length == 1 ? plotRect.left : coords.first.dx,
-        plotRect.bottom,
-      )
-      ..close();
-
-    final fillPaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          AppColors.primaryBlue.withValues(alpha: 0.22),
-          AppColors.primaryBlue.withValues(alpha: 0.02),
-        ],
-      ).createShader(plotRect);
-    canvas.drawPath(fillPath, fillPaint);
-
-    final strokePaint = Paint()
-      ..color = AppColors.primaryBlue
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.4
-      ..strokeCap = StrokeCap.round;
-    canvas.drawPath(linePath, strokePaint);
+    // Plot all observed data points cleanly
+    for (final pt in coords) {
+      canvas.drawCircle(pt, 3.0, Paint()..color = AppColors.primaryBlue);
+    }
 
     // Highlight selected/current observation point + tooltip pill
     final activePt = coords[selectedIndex.clamp(0, coords.length - 1)];

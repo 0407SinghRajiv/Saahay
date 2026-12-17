@@ -76,25 +76,127 @@ class TestRiskBasedIncidentWorkflow(unittest.TestCase):
         self.assertTrue(retry.json()["deduplicated"])
         self.assertEqual(len(incident_workflow.INCIDENTS_WORKFLOW_STORE), 1)
 
-    def test_fallen_electric_pole_hazard_eligible_for_immediate_visibility(self):
+    def test_chinchnaka_flood_report_publishes_directly_without_manual_toggles(self):
         res = self.client.post(
             "/incidents/report",
             json={
-                "category": "Fallen Electric Pole",
-                "title": "Live wire across market road",
-                "description": "Electric pole fallen in floodwater sparking",
+                "category": "Waterlogging",
+                "title": "Flood alert near Chinchnaka",
+                "description": "Flood water is rising near Chinchnaka.",
                 "severity": "Moderate",
-                "taluka": "Khed",
-                "lat": 17.718,
-                "long": 73.395,
+                "taluka": "Chiplun",
+                "lat": 17.5328,
+                "long": 73.5179,
                 "user_id": "citizen-102",
+                "client_request_id": "req-chinchnaka-1",
             },
         )
         self.assertEqual(res.status_code, 200)
         inc = res.json()["incident"]
+        self.assertTrue(inc["is_flood_related"])
         self.assertEqual(inc["status"], "community_reported")
-        self.assertEqual(inc["risk_classification"], "hazardous_infrastructure")
-        self.assertTrue(inc["threat_to_safety"])
+        self.assertTrue(inc["public_map_visible"])
+        self.assertFalse(inc["requires_citizen_verification"])
+        self.assertFalse(inc["requires_authority_approval"])
+        self.assertGreaterEqual(len(inc["verification_history"]), 1)
+
+        map_res = self.client.get("/incidents/map", params={"taluka": "Chiplun"})
+        self.assertEqual(map_res.status_code, 200)
+        self.assertIn(inc["id"], [i["id"] for i in map_res.json()["incidents"]])
+
+    def test_non_flood_categories_and_bare_water_do_not_auto_publish(self):
+        cases = [
+            ("Potholes", "Deep pothole filled with rainwater near bus stand"),
+            ("Road Blocked", "Fallen tree blocking one lane"),
+            ("Landslide", "Small mudslide debris along ghat shoulder"),
+            ("Bridge Damage", "Railing damaged on approach bridge"),
+            ("Power Outage", "Feeder line outage near market"),
+            ("Other", "Drinking water pipe leak near tap post"),
+        ]
+        for idx, (cat, desc) in enumerate(cases):
+            res = self.client.post(
+                "/incidents/report",
+                json={
+                    "category": cat,
+                    "title": f"{cat} report",
+                    "description": desc,
+                    "severity": "Moderate",
+                    "taluka": "Chiplun",
+                    "lat": 17.530 + idx * 0.01,
+                    "long": 73.518,
+                    "user_id": f"citizen-nonflood-{idx}",
+                },
+            )
+            self.assertEqual(res.status_code, 200, msg=f"Failed for {cat}: {res.text}")
+            inc = res.json()["incident"]
+            self.assertFalse(inc["is_flood_related"], msg=f"{cat} wrongly marked flood-related")
+            self.assertEqual(inc["status"], "pending_verification", msg=f"{cat} auto-published!")
+            self.assertFalse(inc["public_map_visible"])
+            self.assertTrue(inc["requires_citizen_verification"])
+            self.assertTrue(inc["requires_authority_approval"])
+
+        map_res = self.client.get("/incidents/map")
+        self.assertEqual(map_res.status_code, 200)
+        self.assertEqual(map_res.json()["count"], 0)
+
+    def test_invalid_coordinates_and_same_user_duplicate_prevention(self):
+        bad = self.client.post(
+            "/incidents/report",
+            json={
+                "category": "Flood",
+                "title": "River flooding",
+                "description": "Flood water entering homes",
+                "taluka": "Chiplun",
+                "lat": 0.0,
+                "long": 0.0,
+                "user_id": "citizen-bad-coord",
+            },
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        missing = self.client.post(
+            "/incidents/report",
+            json={
+                "category": "Flood",
+                "title": "River flooding",
+                "description": "Flood water entering homes",
+                "taluka": "Chiplun",
+                "user_id": "citizen-missing-coord",
+            },
+        )
+        self.assertEqual(missing.status_code, 422)
+
+        first = self.client.post(
+            "/incidents/report",
+            json={
+                "category": "Flood",
+                "title": "Flood near bridge",
+                "description": "Flood water is rising near Chinchnaka.",
+                "taluka": "Chiplun",
+                "lat": 17.533,
+                "long": 73.519,
+                "user_id": "citizen-same-1",
+            },
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertFalse(first.json()["deduplicated"])
+
+        same_user_dup = self.client.post(
+            "/incidents/report",
+            json={
+                "category": "Flood",
+                "title": "Flood near bridge",
+                "description": "Flood water is rising near Chinchnaka.",
+                "taluka": "Chiplun",
+                "lat": 17.5331,
+                "long": 73.5191,
+                "user_id": "citizen-same-1",
+            },
+        )
+        self.assertEqual(same_user_dup.status_code, 200)
+        self.assertTrue(same_user_dup.json()["deduplicated"])
+        self.assertTrue(same_user_dup.json().get("duplicate_prevented"))
+        self.assertEqual(len(incident_workflow.INCIDENTS_WORKFLOW_STORE), 1)
 
     def test_general_infrastructure_requires_authority_approval_and_reject_hides(self):
         pothole_res = self.client.post(
@@ -220,8 +322,9 @@ class TestRiskBasedIncidentWorkflow(unittest.TestCase):
         first = self.client.post(
             "/incidents/report",
             json={
-                "category": "Landslide",
-                "title": "Hillside mudslide on NH-66",
+                "category": "River Overflow",
+                "title": "Shastri river overflowing near NH-66",
+                "description": "River overflow crossing embankment",
                 "severity": "Critical",
                 "taluka": "Sangameshwar",
                 "lat": 17.185,
@@ -232,15 +335,16 @@ class TestRiskBasedIncidentWorkflow(unittest.TestCase):
 
         dup_check = self.client.post(
             "/incidents/check-duplicates",
-            json={"category": "Landslide", "lat": 17.1855, "long": 73.5524},
+            json={"category": "River Overflow", "lat": 17.1855, "long": 73.5524},
         )
         self.assertGreaterEqual(dup_check.json()["count"], 1)
 
         second = self.client.post(
             "/incidents/report",
             json={
-                "category": "Landslide",
-                "title": "Debris blocking NH-66 lane",
+                "category": "River Overflow",
+                "title": "Overflow blocking NH-66 lane",
+                "description": "River water spilling onto highway",
                 "severity": "Critical",
                 "taluka": "Sangameshwar",
                 "lat": 17.1854,

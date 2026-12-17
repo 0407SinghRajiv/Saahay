@@ -24,6 +24,50 @@ enum FloodRiskLevel {
       };
 }
 
+/// Timestamped river gauge / model observation from `GET /river-telemetry/{taluka}`.
+class RiverObservationPoint {
+  const RiverObservationPoint({
+    required this.observedAt,
+    required this.timeLabel,
+    required this.value,
+    this.date = '',
+    this.unit = 'm³/s',
+    this.stationName = '',
+    this.status = 'NORMAL',
+  });
+
+  final String observedAt;
+  final String timeLabel;
+  final double value;
+  final String date;
+  final String unit;
+  final String stationName;
+  final String status;
+
+  factory RiverObservationPoint.fromJson(Map<String, dynamic> json) {
+    return RiverObservationPoint(
+      observedAt: (json['observed_at'] ?? '').toString(),
+      timeLabel: (json['time_label'] ?? '').toString(),
+      value: _toDouble(json['discharge_m3s'] ?? json['value']),
+      date: (json['date'] ?? '').toString(),
+      unit: (json['unit'] ?? 'm³/s').toString(),
+      stationName: (json['station_name'] ?? '').toString(),
+      status: (json['status'] ?? 'NORMAL').toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'observed_at': observedAt,
+        'time_label': timeLabel,
+        'value': value,
+        'discharge_m3s': value,
+        'date': date,
+        'unit': unit,
+        'station_name': stationName,
+        'status': status,
+      };
+}
+
 /// Daily river discharge point from `GET /river-telemetry/{taluka}`.
 class RiverForecastDay {
   const RiverForecastDay({
@@ -32,6 +76,8 @@ class RiverForecastDay {
     required this.dischargeMeanM3s,
     required this.status,
     required this.isPeak,
+    this.isObserved = false,
+    this.isForecast = false,
   });
 
   final String date;
@@ -39,6 +85,8 @@ class RiverForecastDay {
   final double dischargeMeanM3s;
   final String status;
   final bool isPeak;
+  final bool isObserved;
+  final bool isForecast;
 
   factory RiverForecastDay.fromJson(Map<String, dynamic> json) {
     return RiverForecastDay(
@@ -47,6 +95,8 @@ class RiverForecastDay {
       dischargeMeanM3s: _toDouble(json['discharge_mean_m3s']),
       status: (json['status'] ?? 'NORMAL').toString(),
       isPeak: json['is_peak'] == true,
+      isObserved: json['is_observed'] == true || json['data_type'] == 'observed',
+      isForecast: json['is_forecast'] == true || json['data_type'] == 'forecast',
     );
   }
 
@@ -56,6 +106,8 @@ class RiverForecastDay {
         'discharge_mean_m3s': dischargeMeanM3s,
         'status': status,
         'is_peak': isPeak,
+        'is_observed': isObserved,
+        'is_forecast': isForecast,
       };
 }
 
@@ -78,6 +130,10 @@ class RiverTelemetry {
     this.peakForecastDischargeM3s = 0,
     this.peakForecastDate = '',
     this.forecast7Days = const [],
+    this.historical6Hours = const [],
+    this.historical7Days = const [],
+    this.forecastFutureDays = const [],
+    this.historicalUnavailable = false,
     this.hasDischargeMeasurement = true,
     this.hasVerifiedThresholds = true,
   });
@@ -87,7 +143,7 @@ class RiverTelemetry {
   final String description;
   final double currentPeakDischargeM3s;
   final int currentLitersPerSec;
-  final String currentStatus; // NORMAL | WARNING | DANGER
+  final String currentStatus; // NORMAL | WARNING | DANGER | UNAVAILABLE
   final String maxRiskLevel;
   final double warningThresholdM3s;
   final double dangerThresholdM3s;
@@ -98,11 +154,18 @@ class RiverTelemetry {
   final double peakForecastDischargeM3s;
   final String peakForecastDate;
   final List<RiverForecastDay> forecast7Days;
+  final List<RiverObservationPoint> historical6Hours;
+  final List<RiverForecastDay> historical7Days;
+  final List<RiverForecastDay> forecastFutureDays;
+  final bool historicalUnavailable;
   final bool hasDischargeMeasurement;
   final bool hasVerifiedThresholds;
 
   factory RiverTelemetry.fromJson(Map<String, dynamic> json) {
     final rawForecast = (json['forecast_7days'] as List<dynamic>?) ?? const [];
+    final rawHist6h = (json['historical_6hours'] as List<dynamic>?) ?? const [];
+    final rawHist7d = (json['historical_7days'] as List<dynamic>?) ?? const [];
+    final rawFuture = (json['forecast_future_days'] as List<dynamic>?) ?? const [];
     final parsedUpdated = DateTime.tryParse(
       (json['last_updated'] ?? '').toString(),
     );
@@ -135,6 +198,19 @@ class RiverTelemetry {
           .whereType<Map<String, dynamic>>()
           .map(RiverForecastDay.fromJson)
           .toList(),
+      historical6Hours: rawHist6h
+          .whereType<Map<String, dynamic>>()
+          .map(RiverObservationPoint.fromJson)
+          .toList(),
+      historical7Days: rawHist7d
+          .whereType<Map<String, dynamic>>()
+          .map(RiverForecastDay.fromJson)
+          .toList(),
+      forecastFutureDays: rawFuture
+          .whereType<Map<String, dynamic>>()
+          .map(RiverForecastDay.fromJson)
+          .toList(),
+      historicalUnavailable: json['historical_unavailable'] == true,
       hasDischargeMeasurement: hasDischarge,
       hasVerifiedThresholds: hasThresholds,
     );
@@ -144,7 +220,7 @@ class RiverTelemetry {
         'taluka': taluka,
         'river_basin': riverBasin,
         'description': description,
-        'current_peak_discharge': currentPeakDischargeM3s,
+        if (hasDischargeMeasurement) 'current_peak_discharge': currentPeakDischargeM3s,
         'current_liters_per_sec': currentLitersPerSec,
         'current_status': currentStatus,
         'max_risk_level': maxRiskLevel,
@@ -157,6 +233,10 @@ class RiverTelemetry {
         'peak_forecast_discharge': peakForecastDischargeM3s,
         'peak_forecast_date': peakForecastDate,
         'forecast_7days': forecast7Days.map((e) => e.toJson()).toList(),
+        'historical_6hours': historical6Hours.map((e) => e.toJson()).toList(),
+        'historical_7days': historical7Days.map((e) => e.toJson()).toList(),
+        'forecast_future_days': forecastFutureDays.map((e) => e.toJson()).toList(),
+        'historical_unavailable': historicalUnavailable,
       };
 }
 

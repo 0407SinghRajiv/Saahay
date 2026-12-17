@@ -13,8 +13,12 @@ import 'package:sahaay_citizen/core/camera/camera_capture_service.dart';
 import 'package:sahaay_citizen/core/theme/app_theme.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/citizen_user_model.dart';
 import 'package:sahaay_citizen/features/incidents/data/repositories/incident_repository.dart';
+import 'package:sahaay_citizen/features/incidents/screens/report_incident_screen.dart';
 import 'package:sahaay_citizen/features/map/screens/disaster_map_screen.dart';
+import 'package:sahaay_citizen/features/dashboard/widgets/weather_flood_section.dart';
+import 'package:sahaay_citizen/models/flood_risk_model.dart';
 import 'package:sahaay_citizen/models/incident_report_model.dart';
+import 'package:sahaay_citizen/models/weather_model.dart';
 import 'package:sahaay_citizen/providers/citizen_app_provider.dart';
 import 'package:sahaay_citizen/services/dashboard_cache_service.dart';
 import 'package:sahaay_citizen/services/location_service.dart';
@@ -285,5 +289,135 @@ void main() {
 
     expect(find.text('Floodwater overflowing bridge'), findsOneWidget);
     expect(find.text('Community Unverified'), findsOneWidget);
+  });
+
+  testWidgets('ReportIncidentScreen hides manual emergency toggles completely', (tester) async {
+    final repo = _RiskTestIncidentRepository();
+    final api = SahaayApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((req) async => http.Response(jsonEncode({'ok': true}), 200)),
+    );
+    final provider = CitizenAppProvider(
+      apiService: api,
+      locationService: _TestLocationService(),
+      cacheService: DashboardCacheService(),
+      incidentRepository: repo,
+      enableAutoInit: false,
+    );
+    provider.syncAuthenticatedUser(user);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: provider,
+        child: MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const ReportIncidentScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Immediate threat to human safety'), findsNothing);
+    expect(find.text('Urgent public map awareness needed'), findsNothing);
+    expect(find.byType(SwitchListTile), findsNothing);
+  });
+
+  testWidgets('RiverTrend card toggles Past 6 Hours vs Past 7 Days and shows separate Forecast section', (tester) async {
+    final river = RiverTelemetry(
+      taluka: 'Chiplun',
+      riverBasin: 'Vashishti River Basin',
+      description: 'Test basin',
+      currentPeakDischargeM3s: 24.5,
+      currentLitersPerSec: 24500,
+      currentStatus: 'NORMAL',
+      maxRiskLevel: 'NORMAL',
+      warningThresholdM3s: 50,
+      dangerThresholdM3s: 120,
+      dangerPercentage: 20,
+      provider: 'Copernicus GloFAS',
+      lastUpdated: DateTime.now(),
+      historical6Hours: const [],
+      historical7Days: const [
+        RiverForecastDay(
+          date: '2026-12-16',
+          dischargeMaxM3s: 21.0,
+          dischargeMeanM3s: 19.0,
+          status: 'NORMAL',
+          isPeak: false,
+          isObserved: true,
+        ),
+        RiverForecastDay(
+          date: '2026-12-17',
+          dischargeMaxM3s: 24.5,
+          dischargeMeanM3s: 22.0,
+          status: 'NORMAL',
+          isPeak: false,
+          isObserved: true,
+        ),
+      ],
+      forecastFutureDays: const [
+        RiverForecastDay(
+          date: '2026-12-18',
+          dischargeMaxM3s: 31.2,
+          dischargeMeanM3s: 28.0,
+          status: 'NORMAL',
+          isPeak: true,
+          isForecast: true,
+        ),
+      ],
+    );
+
+    final weather = TalukaWeather(
+      taluka: 'Chiplun',
+      lat: 17.53,
+      long: 73.52,
+      temperatureC: 27.0,
+      humidityPercent: 85.0,
+      rainfall24hMm: 14.0,
+      windSpeedKmh: 12.0,
+      observationTime: '2026-12-17 14:00',
+      fetchedAt: DateTime.now(),
+      isStale: true,
+      weatherStatus: 'stale',
+    );
+
+    var refreshTapped = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.lightTheme,
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: WeatherAndFloodSection(
+              taluka: 'Chiplun',
+              weatherState: DataLoadState.loaded,
+              weather: weather,
+              weatherError: null,
+              floodRiskState: DataLoadState.loaded,
+              floodRisk: CombinedFloodRisk(
+                riverTelemetry: river,
+                fetchedAt: DateTime.now(),
+              ),
+              floodRiskError: null,
+              onRetryWeather: () => refreshTapped = true,
+              onRetryFlood: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('STALE'), findsOneWidget);
+    expect(find.text('Past 6 Hours'), findsOneWidget);
+    expect(find.text('Past 7 Days'), findsOneWidget);
+    expect(find.text('River Forecast (Predicted)'), findsOneWidget);
+
+    await tester.tap(find.text('Past 6 Hours'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No 6-hour river observations recorded yet'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('weather_manual_refresh_btn')));
+    expect(refreshTapped, isTrue);
   });
 }

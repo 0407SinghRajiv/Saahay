@@ -15,6 +15,7 @@ import { CitizenSimulation } from './components/CitizenSimulation';
 import { SafeZoneList } from './components/SafeZoneList';
 import { EmergencySOSModal } from './components/EmergencySOSModal';
 import { EvacuationGuidanceModal } from './components/EvacuationGuidanceModal';
+import { ReportIncidentModal } from './components/ReportIncidentModal';
 import { DateSelectionBar, SimulationDisclaimerBanner } from '../../components/DateSelectionBar';
 import {
   fetchTalukas,
@@ -30,7 +31,7 @@ import { subscribeToSafeZones } from '../../services/safeZoneService';
 import { subscribeToPublicIncidents } from '../../services/incidentService';
 import { supabase, signOutCitizen } from '../../services/supabaseClient';
 import { useGeolocation } from '../../hooks/useGeolocation';
-import { Navigation, ShieldAlert, Waves, Search, ArrowRight } from 'lucide-react';
+import { Navigation, ShieldAlert, Waves, Search, ArrowRight, PlusCircle } from 'lucide-react';
 
 
 export function CitizenApp() {
@@ -58,6 +59,8 @@ export function CitizenApp() {
   const [votedIncidentKeys, setVotedIncidentKeys] = useState({});
   const [isSOSOpen, setIsSOSOpen] = useState(false);
   const [isEvacOpen, setIsEvacOpen] = useState(false);
+  const [isReportOpen, setIsReportOpen] = useState(false);
+  const [weatherRefreshing, setWeatherRefreshing] = useState(false);
 
   // Date selection state for simulation mode (defaults strictly to empty string for real-time live data)
   const [selectedDate, setSelectedDate] = useState(() => {
@@ -117,7 +120,50 @@ export function CitizenApp() {
   const [lastUpdated, setLastUpdated] = useState(null);
 
 
-  // Load weather and prediction for selected taluka
+  // Independent live weather refresh handler (decoupled from ML prediction)
+  const handleRefreshWeather = useCallback(async () => {
+    setWeatherRefreshing(true);
+    try {
+      const freshWeather = await fetchWeather(selectedTaluka, selectedDate, { refresh: true });
+      setWeatherData(freshWeather);
+      setAllTalukaData((prev) => ({
+        ...prev,
+        [selectedTaluka]: {
+          ...(prev[selectedTaluka] || {}),
+          weather: freshWeather
+        }
+      }));
+      if (freshWeather?.fetched_at) {
+        const dt = new Date(freshWeather.fetched_at);
+        if (!Number.isNaN(dt.getTime())) {
+          setLastUpdated(dt);
+        }
+      }
+    } catch (err) {
+      console.warn('Manual weather refresh failed; keeping last successful response marked stale:', err);
+      setWeatherData((prev) => (prev ? { ...prev, stale: true, weather_status: 'stale' } : prev));
+    } finally {
+      setWeatherRefreshing(false);
+    }
+  }, [selectedTaluka, selectedDate]);
+
+  const handleIncidentSubmitted = useCallback(async (submitResponse) => {
+    try {
+      const refreshed = await fetchPublicMapIncidents();
+      const newInc = submitResponse?.incident;
+      if (
+        newInc &&
+        submitResponse?.classification?.public_map_visible &&
+        !refreshed.some((item) => item.id === newInc.id)
+      ) {
+        setPublicIncidents([{ ...newInc, lat: newInc.latitude ?? newInc.lat, long: newInc.longitude ?? newInc.long }, ...refreshed]);
+      } else {
+        setPublicIncidents(refreshed);
+      }
+    } catch (err) {
+      console.warn('Post-submit map refresh error:', err);
+    }
+  }, []);
   const loadTalukaData = useCallback(async (talukaName, dateToUse = selectedDate) => {
     try {
       const [wData, rData] = await Promise.all([
@@ -571,6 +617,32 @@ export function CitizenApp() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
                 <div className="dashboard-grid">
                   <div className="dashboard-left">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <span style={{ fontSize: '0.82rem', fontWeight: '700', color: '#475569' }}>
+                        Live Citizen Hazard Map & Shelter Overview
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsReportOpen(true)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          background: '#dc2626',
+                          color: '#ffffff',
+                          border: 'none',
+                          borderRadius: '6px',
+                          padding: '0.45rem 0.9rem',
+                          fontSize: '0.8rem',
+                          fontWeight: '800',
+                          cursor: 'pointer',
+                          boxShadow: '0 2px 6px rgba(220, 38, 38, 0.25)'
+                        }}
+                      >
+                        <PlusCircle size={15} />
+                        <span>Report Flood / Hazard</span>
+                      </button>
+                    </div>
                     <MapView
                       talukas={talukas}
                       selectedTaluka={selectedTaluka}
@@ -617,6 +689,8 @@ export function CitizenApp() {
                       weatherData={weatherData}
                       selectedTaluka={selectedTaluka}
                       loading={loading}
+                      refreshing={weatherRefreshing}
+                      onRefreshWeather={handleRefreshWeather}
                     />
                   </div>
                 </div>
@@ -836,6 +910,17 @@ export function CitizenApp() {
         currentUser={currentUser}
         defaultTaluka={selectedTaluka}
         userLocation={userLocation}
+      />
+
+      {/* Citizen Incident Reporting Modal (Backend-Driven Classification, No Manual Toggles) */}
+      <ReportIncidentModal
+        isOpen={isReportOpen}
+        onClose={() => setIsReportOpen(false)}
+        talukas={talukas}
+        defaultTaluka={selectedTaluka}
+        userLocation={userLocation}
+        currentUser={currentUser}
+        onIncidentSubmitted={handleIncidentSubmitted}
       />
 
       {/* Evacuation Route & Shelter Guidance Modal */}

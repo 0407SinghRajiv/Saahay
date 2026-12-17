@@ -47,6 +47,9 @@ class TalukaWeather {
     this.conditionOverride,
     this.forecast72h = const [],
     this.isCached = false,
+    this.isStale = false,
+    this.weatherStatus = 'live',
+    this.staleReason,
   });
 
   final String taluka;
@@ -62,6 +65,9 @@ class TalukaWeather {
   final String? conditionOverride;
   final List<HourlyForecastPoint> forecast72h;
   final bool isCached;
+  final bool isStale;
+  final String weatherStatus; // live | cached | stale | unavailable
+  final String? staleReason;
 
   /// Apparent ("Feels like") temperature from backend if provided, or
   /// deterministic Steadman apparent temperature derived from live T/RH/Wind.
@@ -87,7 +93,14 @@ class TalukaWeather {
     return 'Clear / Dry';
   }
 
-  TalukaWeather copyWith({bool? isCached}) {
+  TalukaWeather copyWith({
+    bool? isCached,
+    bool? isStale,
+    String? weatherStatus,
+    String? staleReason,
+  }) {
+    final nextStale = isStale ?? this.isStale;
+    final nextCached = isCached ?? this.isCached;
     return TalukaWeather(
       taluka: taluka,
       lat: lat,
@@ -101,7 +114,10 @@ class TalukaWeather {
       feelsLikeC: feelsLikeC,
       conditionOverride: conditionOverride,
       forecast72h: forecast72h,
-      isCached: isCached ?? this.isCached,
+      isCached: nextCached,
+      isStale: nextStale,
+      weatherStatus: weatherStatus ?? (nextStale ? 'stale' : (nextCached ? 'cached' : this.weatherStatus)),
+      staleReason: staleReason ?? this.staleReason,
     );
   }
 
@@ -115,6 +131,17 @@ class TalukaWeather {
     final rawFeelsLike =
         current['feels_like'] ?? current['apparent_temperature'];
 
+    final backendCached = json['cached'] == true;
+    final backendStale = json['stale'] == true;
+    final effectiveCached = isCached || backendCached;
+    final effectiveStatus = (json['weather_status'] ??
+            (backendStale ? 'stale' : (effectiveCached ? 'cached' : 'live')))
+        .toString();
+    final parsedFetched = DateTime.tryParse(
+      (json['fetched_at'] ?? json['last_updated'] ?? '').toString(),
+    );
+    final resolvedFetched = fetchedAt ?? parsedFetched ?? (effectiveCached ? null : DateTime.now());
+
     return TalukaWeather(
       taluka: (json['taluka'] ?? '').toString(),
       lat: _toDouble(json['lat']),
@@ -127,12 +154,15 @@ class TalukaWeather {
       feelsLikeC:
           rawFeelsLike != null ? _toDouble(rawFeelsLike) : null,
       conditionOverride: current['condition']?.toString(),
-      fetchedAt: isCached ? fetchedAt : (fetchedAt ?? DateTime.now()),
+      fetchedAt: resolvedFetched,
       forecast72h: rawForecast
           .whereType<Map<String, dynamic>>()
           .map(HourlyForecastPoint.fromJson)
           .toList(),
-      isCached: isCached,
+      isCached: effectiveCached,
+      isStale: backendStale || effectiveStatus == 'stale',
+      weatherStatus: effectiveStatus,
+      staleReason: json['stale_reason']?.toString(),
     );
   }
 
@@ -141,6 +171,10 @@ class TalukaWeather {
         'lat': lat,
         'long': long,
         if (fetchedAt != null) 'fetched_at': fetchedAt!.toIso8601String(),
+        'cached': isCached,
+        'stale': isStale,
+        'weather_status': weatherStatus,
+        if (staleReason != null) 'stale_reason': staleReason,
         'current': {
           'temperature': temperatureC,
           'humidity': humidityPercent,

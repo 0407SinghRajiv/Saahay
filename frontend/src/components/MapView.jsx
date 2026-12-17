@@ -1312,6 +1312,15 @@ export const MapView = ({
                       <div style={{ fontSize: '0.74rem', color: '#475569', marginBottom: '4px' }}>
                         {inc.taluka} • {inc.category} ({inc.severity})
                       </div>
+                      {(inc.location || inc.created_at || inc.timestamp) && (
+                        <div style={{ fontSize: '0.7rem', color: '#64748b', marginBottom: '4px' }}>
+                          {inc.location ? `📍 ${inc.location}` : ''}
+                          {inc.location && (inc.created_at || inc.timestamp) ? ' • ' : ''}
+                          {(inc.created_at || inc.timestamp)
+                            ? `🕒 ${new Date(inc.created_at || inc.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+                            : ''}
+                        </div>
+                      )}
                       {inc.description && (
                         <p style={{ fontSize: '0.74rem', color: '#334155', margin: '0 0 6px 0' }}>
                           {inc.description}

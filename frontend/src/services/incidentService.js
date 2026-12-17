@@ -2,6 +2,38 @@ import { supabase, supabaseAdmin } from './supabaseClient';
 
 export const INCIDENT_EVIDENCE_BUCKET = 'incident-evidence';
 
+export const uploadIncidentEvidencePhoto = async (file, userId = 'web-citizen') => {
+  if (!file) return { photoPath: '', photoUrl: '' };
+  const client = supabaseAdmin || supabase;
+  if (!client) return { photoPath: '', photoUrl: '' };
+
+  try {
+    const extRaw = String(file.name || '').split('.').pop()?.toLowerCase() || 'jpg';
+    const ext = ['png', 'jpeg', 'jpg', 'webp'].includes(extRaw) ? extRaw : 'jpg';
+    const safeUid = String(userId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const storagePath = `citizen/${safeUid}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { error } = await client.storage
+      .from(INCIDENT_EVIDENCE_BUCKET)
+      .upload(storagePath, file, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`
+      });
+    if (error) {
+      console.warn('Supabase incident photo upload warning:', error.message);
+      return { photoPath: '', photoUrl: '' };
+    }
+    const { data: pub } = client.storage.from(INCIDENT_EVIDENCE_BUCKET).getPublicUrl(storagePath);
+    return {
+      photoPath: storagePath,
+      photoUrl: pub?.publicUrl || (await resolveEvidenceSignedUrl(storagePath)) || ''
+    };
+  } catch (err) {
+    console.warn('Incident evidence upload exception:', err);
+    return { photoPath: '', photoUrl: '' };
+  }
+};
+
 const getClient = async () => {
   try {
     const {

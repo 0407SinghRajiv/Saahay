@@ -82,18 +82,26 @@ class SupabaseIncidentRepository
 
   static const String bucketName = 'incident-evidence';
   static const List<String> criticalDisasterCategories = [
+    'Flood',
+    'Flash Flood',
+    'Rising River Water',
     'Rising Floodwater',
     'River Overflow',
     'Residential Flooding',
-    'Landslide',
+    'Water Entering Residential Areas',
+    'Flooding Near Bridges',
     'Severe Waterlogging',
     'Submerged Bridges',
     'Flood-Related Road Blockage',
-    'Bridge Damage',
-    'Fallen Electric Pole',
   ];
 
   static const List<String> categories = [
+    'Flood',
+    'Rising River Water',
+    'River Overflow',
+    'Water Entering Residential Areas',
+    'Flash Flood',
+    'Flooding Near Bridges',
     'Waterlogging',
     'Road Blocked',
     'Landslide',
@@ -101,7 +109,6 @@ class SupabaseIncidentRepository
     'Power Outage',
     'Potholes',
     'Rising Floodwater',
-    'River Overflow',
     'Residential Flooding',
     'Severe Waterlogging',
     'Submerged Bridges',
@@ -111,9 +118,49 @@ class SupabaseIncidentRepository
     'Minor Road Damage',
     'General Maintenance',
     'Non-Critical Obstruction',
+    'Other',
   ];
 
   SupabaseClient get _client => _overrideClient ?? Supabase.instance.client;
+
+  /// Uploads only the evidence photograph to Supabase Storage so the centralized
+  /// FastAPI backend (`POST /incidents/report`) can classify and persist the report.
+  Future<({String photoPath, String photoUrl, String? accessToken})>
+      uploadEvidenceForBackend({
+    required String userId,
+    required CapturedEvidencePhoto evidencePhoto,
+    String? clientRequestId,
+  }) async {
+    final trimmedReqId = clientRequestId?.trim();
+    final incidentId = (trimmedReqId != null && _uuidRegex.hasMatch(trimmedReqId))
+        ? trimmedReqId
+        : _generateUuidV4();
+    final storagePath = '$userId/$incidentId/incident_photo.jpg';
+    await _client.storage
+        .from(bucketName)
+        .uploadBinary(
+          storagePath,
+          evidencePhoto.bytes,
+          fileOptions: FileOptions(
+            contentType: evidencePhoto.mimeType,
+            cacheControl: '3600',
+            upsert: true,
+          ),
+        )
+        .timeout(AppConfig.telemetryTimeout);
+    final signedUrl = await _createSignedUrl(storagePath);
+    String? token;
+    try {
+      token = _client.auth.currentSession?.accessToken;
+    } catch (_) {
+      token = null;
+    }
+    return (
+      photoPath: storagePath,
+      photoUrl: signedUrl,
+      accessToken: token,
+    );
+  }
 
   @override
   Future<List<IncidentReport>> fetchMyIncidents({

@@ -55,34 +55,50 @@ CREATE TABLE IF NOT EXISTS public.incident_classification_rules (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Seed default configurable rules (preserving existing & adding critical/hazard rules)
+-- Seed & synchronize centralized classification rules
 INSERT INTO public.incident_classification_rules (
     rule_key, category_pattern, min_severity, requires_safety_threat,
     requires_public_awareness, risk_classification, initial_status,
     public_map_visible, notify_authority_immediately, priority_rank, description
 ) VALUES
+    ('rule_flood', 'Flood', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 8, 'Flood emergency requires immediate citizen map visibility.'),
+    ('rule_flash_flood', 'Flash Flood', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 9, 'Flash flood requires immediate citizen map visibility.'),
+    ('rule_rising_river_water', 'Rising River Water', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 10, 'Rising river water requires immediate citizen map visibility.'),
     ('rule_rising_floodwater', 'Rising Floodwater', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 10, 'Rising floodwater requires immediate unverified citizen map awareness.'),
     ('rule_river_overflow', 'River Overflow', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 11, 'River overflow or bank breach requires instant community visibility.'),
+    ('rule_water_entering_residential', 'Water Entering Residential Areas', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 12, 'Floodwater entering residential areas requires immediate visibility.'),
     ('rule_residential_flooding', 'Residential Flooding', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 12, 'Floodwater entering homes requires immediate visibility and authority alert.'),
-    ('rule_landslide', 'Landslide', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 13, 'Landslides/mudslides pose direct life-safety risk.'),
+    ('rule_flooding_near_bridges', 'Flooding Near Bridges', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 13, 'Flooding near bridges or riverbanks requires immediate routing hazard visibility.'),
     ('rule_severe_waterlogging', 'Severe Waterlogging', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 14, 'Severe waterlogging disrupting transport or homes.'),
     ('rule_submerged_bridges', 'Submerged Bridges', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 15, 'Submerged or unsafe bridges require instant routing hazard marker.'),
     ('rule_flood_road_blockage', 'Flood-Related Road Blockage', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 16, 'Flooded/blocked evacuation corridors require immediate public visibility.'),
-    ('rule_bridge_damage', 'Bridge Damage', 'Low', false, false, 'critical_disaster', 'community_reported', true, true, 17, 'Structural bridge damage requires instant hazard visibility.'),
-    ('rule_fallen_electric_pole', 'Fallen Electric Pole', 'Low', false, false, 'hazardous_infrastructure', 'community_reported', true, true, 20, 'Fallen electric pole or live wire hazard requires immediate public warning.'),
+    ('rule_landslide', 'Landslide', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 60, 'Landslides follow citizen verification and authority approval unless accompanied by flood emergency.'),
+    ('rule_bridge_damage', 'Bridge Damage', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 61, 'Bridge structural damage follows citizen verification and authority approval.'),
+    ('rule_road_blocked_minor', 'Road Blocked', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 62, 'Non-flood road blockage awaits citizen verification and authority approval.'),
+    ('rule_power_outage_minor', 'Power Outage', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 63, 'Non-flood power outage awaits citizen verification and authority approval.'),
+    ('rule_potholes', 'Potholes', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 80, 'Road surface potholes require citizen verification and authority approval before map publication.'),
+    ('rule_waterlogging_minor', 'Waterlogging', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 70, 'Minor waterlogging awaits verification unless description indicates flood emergency.'),
     ('rule_waterlogging_high', 'Waterlogging', 'High', false, false, 'critical_disaster', 'community_reported', true, true, 25, 'High/Critical/Severe waterlogging becomes immediately visible on citizen map.'),
-    ('rule_road_blocked_high', 'Road Blocked', 'High', false, false, 'critical_disaster', 'community_reported', true, true, 26, 'High-severity road blockage affects emergency access.'),
-    ('rule_power_outage_hazard', 'Power Outage', 'High', true, false, 'hazardous_infrastructure', 'community_reported', true, true, 30, 'Power hazard flagged with threat to human safety gets immediate visibility.'),
-    ('rule_any_safety_threat_escalation', '*', 'High', true, true, 'hazardous_infrastructure', 'community_reported', true, true, 40, 'Any infrastructure incident flagged as high severity + threat to human safety + urgent public awareness.'),
-    ('rule_waterlogging_minor', 'Waterlogging', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 70, 'Low/Moderate localized waterlogging awaits authority review unless flagged urgent.'),
-    ('rule_road_blocked_minor', 'Road Blocked', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 71, 'Non-critical minor road obstruction awaits authority verification.'),
-    ('rule_power_outage_minor', 'Power Outage', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 72, 'Routine non-hazardous power outage awaits verification.'),
-    ('rule_potholes', 'Potholes', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 80, 'General road surface potholes require authority verification before map publication.'),
+    ('rule_road_blocked_high', 'Road Blocked', 'High', false, false, 'general_infrastructure', 'pending_verification', false, false, 62, 'Non-flood road blockage awaits citizen verification and authority approval.'),
+    ('rule_power_outage_hazard', 'Power Outage', 'High', true, false, 'general_infrastructure', 'pending_verification', false, false, 63, 'Power outage awaits verification unless directly tied to active flood hazard.'),
+    ('rule_fallen_electric_pole', 'Fallen Electric Pole', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 64, 'Infrastructure pole hazard awaits verification unless directly tied to flooding.'),
+    ('rule_any_safety_threat_escalation', '*', 'High', true, true, 'general_infrastructure', 'pending_verification', false, false, 90, 'Disabled automatic escalation for non-flood categories.'),
     ('rule_broken_streetlights', 'Broken Streetlights', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 81, 'Streetlight maintenance awaits authority verification.'),
     ('rule_minor_road_damage', 'Minor Road Damage', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 82, 'Minor road damage awaits authority verification.'),
     ('rule_general_maintenance', 'General Maintenance', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 83, 'General civic maintenance awaits authority verification.'),
     ('rule_non_critical_obstruction', 'Non-Critical Obstruction', 'Low', false, false, 'general_infrastructure', 'pending_verification', false, false, 84, 'Minor non-critical obstructions await authority verification.')
-ON CONFLICT (rule_key) DO NOTHING;
+ON CONFLICT (rule_key) DO UPDATE SET
+    category_pattern = EXCLUDED.category_pattern,
+    min_severity = EXCLUDED.min_severity,
+    requires_safety_threat = EXCLUDED.requires_safety_threat,
+    requires_public_awareness = EXCLUDED.requires_public_awareness,
+    risk_classification = EXCLUDED.risk_classification,
+    initial_status = EXCLUDED.initial_status,
+    public_map_visible = EXCLUDED.public_map_visible,
+    notify_authority_immediately = EXCLUDED.notify_authority_immediately,
+    priority_rank = EXCLUDED.priority_rank,
+    description = EXCLUDED.description,
+    updated_at = now();
 
 -- 2. CREATE / MIGRATE TABLE: public.incidents
 CREATE TABLE IF NOT EXISTS public.incidents (
@@ -140,11 +156,19 @@ ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS worsened_count INTEGER NOT
 ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS duplicate_of_id UUID REFERENCES public.incidents(id) ON DELETE SET NULL;
 ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS stale_flagged_at TIMESTAMPTZ;
 ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMPTZ;
+ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS is_flood_related BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS requires_citizen_verification BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.incidents ADD COLUMN IF NOT EXISTS requires_authority_approval BOOLEAN NOT NULL DEFAULT true;
 
 -- Refresh category & status constraints cleanly while preserving legacy categories/statuses
 ALTER TABLE public.incidents DROP CONSTRAINT IF EXISTS incidents_category_check;
 ALTER TABLE public.incidents ADD CONSTRAINT incidents_category_check CHECK (
     category IN (
+        'Flood',
+        'Flash Flood',
+        'Rising River Water',
+        'Water Entering Residential Areas',
+        'Flooding Near Bridges',
         'Waterlogging',
         'Road Blocked',
         'Landslide',
@@ -161,7 +185,8 @@ ALTER TABLE public.incidents ADD CONSTRAINT incidents_category_check CHECK (
         'Broken Streetlights',
         'Minor Road Damage',
         'General Maintenance',
-        'Non-Critical Obstruction'
+        'Non-Critical Obstruction',
+        'Other'
     )
 );
 
@@ -266,7 +291,8 @@ DECLARE
     matched_rule public.incident_classification_rules%ROWTYPE;
     req_sev_rank INTEGER;
     combined_text TEXT;
-    detected_hazard BOOLEAN := false;
+    is_flood_ctx BOOLEAN := false;
+    is_non_flood_water BOOLEAN := false;
     dup_id UUID;
 BEGIN
     -- Never accept pre-verified / pre-resolved citizen inserts
@@ -277,51 +303,6 @@ BEGIN
     NEW.confirm_count := 0;
     NEW.inaccurate_count := 0;
     NEW.worsened_count := 0;
-
-    combined_text := lower(coalesce(NEW.title, '') || ' ' || coalesce(NEW.description, '') || ' ' || coalesce(NEW.category, ''));
-    IF NEW.threat_to_safety = true
-       OR combined_text ~ '(electric pole|live wire|spark|electrocution|submerged|drowning|trapped|collapsed|flash flood|river overflow|rising water|bridge collapse|landslide)'
-    THEN
-        detected_hazard := true;
-    END IF;
-
-    IF detected_hazard THEN
-        NEW.threat_to_safety := true;
-    END IF;
-
-    req_sev_rank := public.sahaay_severity_rank(NEW.severity);
-
-    SELECT *
-    INTO matched_rule
-    FROM public.incident_classification_rules r
-    WHERE r.is_active = true
-      AND (r.category_pattern = '*' OR lower(r.category_pattern) = lower(NEW.category))
-      AND req_sev_rank >= public.sahaay_severity_rank(r.min_severity)
-      AND (r.requires_safety_threat = false OR NEW.threat_to_safety = true)
-      AND (r.requires_public_awareness = false OR NEW.immediate_public_awareness = true OR detected_hazard = true)
-    ORDER BY r.priority_rank ASC
-    LIMIT 1;
-
-    IF FOUND THEN
-        NEW.risk_classification := matched_rule.risk_classification;
-        NEW.status := matched_rule.initial_status;
-        NEW.classification_rule_key := matched_rule.rule_key;
-        NEW.authority_notified := matched_rule.notify_authority_immediately;
-        IF matched_rule.public_map_visible THEN
-            NEW.immediate_public_awareness := true;
-        END IF;
-    ELSIF NEW.threat_to_safety = true AND req_sev_rank >= 3 THEN
-        NEW.risk_classification := 'hazardous_infrastructure';
-        NEW.status := 'community_reported';
-        NEW.classification_rule_key := 'fallback_safety_hazard';
-        NEW.authority_notified := true;
-        NEW.immediate_public_awareness := true;
-    ELSE
-        NEW.risk_classification := 'general_infrastructure';
-        NEW.status := 'pending_verification';
-        NEW.classification_rule_key := 'fallback_general';
-        NEW.authority_notified := false;
-    END IF;
 
     -- Spatial-temporal duplicate detection (~250m within last 2 hours)
     IF NEW.latitude IS NOT NULL AND NEW.longitude IS NOT NULL AND NEW.duplicate_of_id IS NULL THEN
@@ -341,6 +322,68 @@ BEGIN
         IF dup_id IS NOT NULL THEN
             NEW.duplicate_of_id := dup_id;
         END IF;
+    END IF;
+
+    -- Trust centralized backend service_role classification if status is already assigned
+    IF auth.role() = 'service_role' AND NEW.status IN ('community_reported', 'pending_verification') THEN
+        RETURN NEW;
+    END IF;
+
+    combined_text := lower(coalesce(NEW.title, '') || ' ' || coalesce(NEW.description, '') || ' ' || coalesce(NEW.supporting_info, '') || ' ' || coalesce(NEW.category, ''));
+    is_non_flood_water := combined_text ~ '(water pipe|pipe burst|water tank|drinking water|water bottle|tap water|pothole filled with water|stagnant water in pothole|sewage leak)';
+    is_flood_ctx := (NOT is_non_flood_water) AND (
+        lower(NEW.category) IN (
+            'flood', 'flash flood', 'rising river water', 'rising floodwater',
+            'river overflow', 'residential flooding', 'water entering residential areas',
+            'flooding near bridges', 'submerged bridges', 'severe waterlogging',
+            'flood-related road blockage'
+        )
+        OR combined_text ~ '(flash flood|river overflow|river bank|riverbank|rising river|river water.*rising|flood ?water.*rising|water level.*rising|inundat|submerged bridge|flooded road|water entering.*(house|home|building|residential|shop))'
+    );
+
+    req_sev_rank := public.sahaay_severity_rank(NEW.severity);
+
+    IF is_flood_ctx AND NEW.latitude IS NOT NULL AND NEW.longitude IS NOT NULL THEN
+        NEW.is_flood_related := true;
+        NEW.requires_citizen_verification := false;
+        NEW.requires_authority_approval := false;
+        NEW.risk_classification := 'critical_disaster';
+        NEW.status := 'community_reported';
+        NEW.classification_rule_key := 'flood_emergency_auto_publish';
+        NEW.authority_notified := true;
+        NEW.threat_to_safety := true;
+        NEW.immediate_public_awareness := true;
+        RETURN NEW;
+    END IF;
+
+    SELECT *
+    INTO matched_rule
+    FROM public.incident_classification_rules r
+    WHERE r.is_active = true
+      AND lower(r.category_pattern) = lower(NEW.category)
+      AND req_sev_rank >= public.sahaay_severity_rank(r.min_severity)
+    ORDER BY r.priority_rank ASC
+    LIMIT 1;
+
+    IF FOUND THEN
+        NEW.risk_classification := matched_rule.risk_classification;
+        NEW.status := matched_rule.initial_status;
+        NEW.classification_rule_key := matched_rule.rule_key;
+        NEW.authority_notified := matched_rule.notify_authority_immediately;
+        NEW.is_flood_related := matched_rule.public_map_visible;
+        NEW.requires_citizen_verification := NOT matched_rule.public_map_visible;
+        NEW.requires_authority_approval := NOT matched_rule.public_map_visible;
+        IF matched_rule.public_map_visible THEN
+            NEW.immediate_public_awareness := true;
+        END IF;
+    ELSE
+        NEW.is_flood_related := false;
+        NEW.requires_citizen_verification := true;
+        NEW.requires_authority_approval := true;
+        NEW.risk_classification := 'general_infrastructure';
+        NEW.status := 'pending_verification';
+        NEW.classification_rule_key := 'fallback_general';
+        NEW.authority_notified := false;
     END IF;
 
     RETURN NEW;

@@ -35,8 +35,6 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   String _category = SupabaseIncidentRepository.categories.first;
   String _severity = 'High';
   late String _taluka;
-  bool _threatToSafety = false;
-  bool _immediatePublicAwareness = false;
 
   CapturedEvidencePhoto? _capturedPhoto;
   bool _capturingPhoto = false;
@@ -184,8 +182,6 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         location: _locationController.text.trim(),
         supportingInfo: _supportingInfoController.text.trim(),
         evidencePhoto: photo,
-        threatToSafety: _threatToSafety,
-        immediatePublicAwareness: _immediatePublicAwareness,
       );
 
       if (!mounted) return;
@@ -197,8 +193,6 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       setState(() {
         _capturedPhoto = null;
         _submitting = false;
-        _threatToSafety = false;
-        _immediatePublicAwareness = false;
         _lastReferenceId = created.displayReference;
         _lastQueuedOffline = queuedOffline;
         _lastSubmittedStatus = created.status;
@@ -530,30 +524,6 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                                 labelText: 'Supporting Information (Optional)',
                                 hintText: 'Traffic impact, blocked lanes, or safety notes',
                                 alignLabelWithHint: true,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            SwitchListTile.adaptive(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Immediate threat to human safety'),
-                              subtitle: const Text(
-                                'Enable for live electric hazards, rising floodwater, or trapped people.',
-                              ),
-                              value: _threatToSafety,
-                              onChanged: (v) => setState(() {
-                                _threatToSafety = v;
-                                if (v) _immediatePublicAwareness = true;
-                              }),
-                            ),
-                            SwitchListTile.adaptive(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Urgent public map awareness needed'),
-                              subtitle: const Text(
-                                'Critical disaster & safety hazards become visible immediately as unverified community reports.',
-                              ),
-                              value: _immediatePublicAwareness,
-                              onChanged: (v) => setState(
-                                () => _immediatePublicAwareness = v,
                               ),
                             ),
                             const SizedBox(height: 16),

@@ -7,6 +7,16 @@ import {
   Radio,
   Calendar
 } from 'lucide-react';
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  ReferenceLine
+} from 'recharts';
 import { fetchRiverTelemetry, dispatchRiverEmergencyBroadcast } from '../services/api';
 import { fetchRegisteredCitizens } from '../services/supabaseClient';
 
@@ -24,6 +34,7 @@ export const RiverTelemetryWidget = ({
   const [error, setError] = useState(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [registeredCitizensCount, setRegisteredCitizensCount] = useState(1280);
+  const [trendMode, setTrendMode] = useState('7d'); // '6h' | '7d'
 
   // Hydrological Telemetry Date (strictly respects propDate; defaults to live feed)
   const [activeDate, setActiveDate] = useState(() => (propDate !== undefined && propDate !== null ? propDate : ''));
@@ -83,8 +94,22 @@ export const RiverTelemetryWidget = ({
 
   const handleManualRefresh = () => {
     setIsRefreshing(true);
-    loadData();
+    loadDataWithRefresh(true);
   };
+
+  const loadDataWithRefresh = useCallback(async (forceRefresh = false) => {
+    try {
+      setError(null);
+      const data = await fetchRiverTelemetry(taluka, lat, lon, activeDate, { refresh: forceRefresh });
+      setTelemetry(data);
+    } catch (err) {
+      console.error('Failed to load river telemetry:', err);
+      setError('Unable to fetch live GloFAS river stream flow.');
+    } finally {
+      setLoading(false);
+      setIsRefreshing(false);
+    }
+  }, [taluka, lat, lon, activeDate]);
 
   const handleOpenDispatchModal = () => {
     setIsDispatchModalOpen(true);
@@ -180,18 +205,43 @@ export const RiverTelemetryWidget = ({
     );
   }
 
-  const currentDischarge = telemetry.current_peak_discharge || 0;
+  const rawDischarge = telemetry.current_peak_discharge;
+  const hasDischarge = typeof rawDischarge === 'number' && Number.isFinite(rawDischarge);
+  const currentDischarge = hasDischarge ? rawDischarge : 0;
+  const isUnavailable = telemetry.current_status === 'UNAVAILABLE' && !hasDischarge;
   const warningMark = telemetry.warning_threshold_m3s || 45.0;
   const dangerMark = telemetry.danger_threshold_m3s || 100.0;
-  const isDanger = currentDischarge >= dangerMark || telemetry.current_status === 'DANGER';
-  const isWarning = !isDanger && (currentDischarge >= warningMark || telemetry.current_status === 'WARNING');
-  const statusColor = isDanger ? '#dc2626' : isWarning ? '#d97706' : '#16a34a';
-  const statusBg = isDanger ? '#fee2e2' : isWarning ? '#fef3c7' : '#dcfce7';
-  const statusLabel = isDanger ? '🔴 DANGER MARK EXCEEDED' : isWarning ? '🟡 RISING - WARNING MARK' : '🟢 NORMAL FLOW RATE';
+  const isDanger = !isUnavailable && (currentDischarge >= dangerMark || telemetry.current_status === 'DANGER');
+  const isWarning = !isUnavailable && !isDanger && (currentDischarge >= warningMark || telemetry.current_status === 'WARNING');
+  const statusColor = isUnavailable ? '#64748b' : isDanger ? '#dc2626' : isWarning ? '#d97706' : '#16a34a';
+  const statusBg = isUnavailable ? '#f1f5f9' : isDanger ? '#fee2e2' : isWarning ? '#fef3c7' : '#dcfce7';
+  const statusLabel = isUnavailable
+    ? '⚪ TELEMETRY UNAVAILABLE'
+    : isDanger
+      ? '🔴 DANGER MARK EXCEEDED'
+      : isWarning
+        ? '🟡 RISING - WARNING MARK'
+        : '🟢 NORMAL FLOW RATE';
 
   // Gauge percentage computation (clamped 0 to 100)
-  const gaugePercent = Math.min(100, Math.max(5, (currentDischarge / dangerMark) * 100));
+  const gaugePercent = isUnavailable ? 0 : Math.min(100, Math.max(5, (currentDischarge / dangerMark) * 100));
   const warningPercent = Math.min(95, (warningMark / dangerMark) * 100);
+
+  const hist6h = Array.isArray(telemetry.historical_6hours) ? telemetry.historical_6hours : [];
+  const hist7d = Array.isArray(telemetry.historical_7days) ? telemetry.historical_7days : [];
+  const futureDays = Array.isArray(telemetry.forecast_future_days) ? telemetry.forecast_future_days : [];
+
+  const activeTrendData = trendMode === '6h'
+    ? hist6h.map((pt) => ({
+        label: pt.time_label || String(pt.observed_at || '').slice(11, 16),
+        value: Number(pt.discharge_m3s ?? pt.value ?? 0),
+        sub: pt.station_name || pt.provider || 'Observed'
+      }))
+    : hist7d.map((pt) => ({
+        label: pt.label || String(pt.date || '').slice(5),
+        value: Number(pt.discharge_max_m3s ?? pt.value ?? 0),
+        sub: pt.date || ''
+      }));
 
   return (
     <div style={{
@@ -321,14 +371,16 @@ export const RiverTelemetryWidget = ({
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.4rem', marginTop: '0.2rem' }}>
             <span style={{ fontSize: '2.1rem', fontWeight: '900', color: statusColor, lineHeight: 1.1 }}>
-              {currentDischarge}
+              {isUnavailable ? '--' : currentDischarge}
             </span>
             <span style={{ fontSize: '0.95rem', fontWeight: '800', color: '#334155' }}>
               m³/s
             </span>
           </div>
           <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: '600', marginTop: '0.25rem' }}>
-            💧 ~{Math.round(currentDischarge * 1000).toLocaleString()} Liters / second
+            {isUnavailable
+              ? 'No current reading returned by GloFAS'
+              : `💧 ~${Math.round(currentDischarge * 1000).toLocaleString()} Liters / second`}
           </div>
         </div>
 
@@ -400,70 +452,225 @@ export const RiverTelemetryWidget = ({
         </div>
       </div>
 
-      {/* 7-Day Trend Preview */}
-      {telemetry.forecast_7days && telemetry.forecast_7days.length > 0 && (
-        <div style={{ marginTop: '1.2rem' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
-            <span style={{ fontSize: '0.75rem', fontWeight: '800', color: '#334155', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-              {telemetry.is_historical ? '📈 7-Day Hydrologic Reanalysis Timeline (ECMWF GloFAS API)' : '📈 7-Day River Discharge Forecast (ECMWF GloFAS)'}
-            </span>
-            {telemetry.peak_forecast_discharge > 0 && (
-              <span style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: '600' }}>
-                Peak Flow: <strong style={{ color: telemetry.peak_forecast_discharge >= dangerMark ? '#dc2626' : '#0f172a' }}>{telemetry.peak_forecast_discharge} m³/s</strong> ({telemetry.peak_forecast_date})
+      {/* Authority view keeps existing 7-day timeline; Citizen view renders strict Historical Trend + separate Forecast */}
+      {isAuthority ? (
+        telemetry.forecast_7days && telemetry.forecast_7days.length > 0 && (
+          <div style={{ marginTop: '1.2rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: '800', color: '#334155', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                {telemetry.is_historical ? '📈 7-Day Hydrologic Reanalysis Timeline (ECMWF GloFAS API)' : '📈 7-Day River Discharge Forecast (ECMWF GloFAS)'}
               </span>
+              {telemetry.peak_forecast_discharge > 0 && (
+                <span style={{ fontSize: '0.7rem', color: '#64748b', fontWeight: '600' }}>
+                  Peak Flow: <strong style={{ color: telemetry.peak_forecast_discharge >= dangerMark ? '#dc2626' : '#0f172a' }}>{telemetry.peak_forecast_discharge} m³/s</strong> ({telemetry.peak_forecast_date})
+                </span>
+              )}
+            </div>
+
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
+              gap: '0.35rem',
+              width: '100%'
+            }}>
+              {telemetry.forecast_7days.map((item, idx) => {
+                const val = item.discharge_max_m3s;
+                const isDayDanger = val >= dangerMark;
+                const isDayWarning = !isDayDanger && val >= warningMark;
+                const isSelected = item.is_selected_date || (telemetry.selected_date && item.date === telemetry.selected_date);
+                const isToday = !telemetry.is_historical && idx === 0;
+
+                return (
+                  <div
+                    key={item.date}
+                    style={{
+                      background: isSelected
+                        ? (isDayDanger ? '#fee2e2' : '#f0fdf4')
+                        : (isDayDanger ? '#fff1f2' : isDayWarning ? '#fef3c7' : isToday ? '#f0fdf4' : '#f8fafc'),
+                      padding: '0.5rem 0.3rem',
+                      borderRadius: '8px',
+                      textAlign: 'center',
+                      border: isSelected
+                        ? `2px solid ${isDayDanger ? '#dc2626' : '#059669'}`
+                        : `1px solid ${isDayDanger ? '#fca5a5' : isDayWarning ? '#fde68a' : isToday ? '#86efac' : '#e2e8f0'}`,
+                      boxShadow: isSelected ? `0 2px 8px ${isDayDanger ? 'rgba(220,38,38,0.25)' : 'rgba(5,150,105,0.2)'}` : 'none',
+                      transform: isSelected ? 'scale(1.03)' : 'none',
+                      transition: 'all 0.2s ease',
+                      position: 'relative'
+                    }}
+                  >
+                    <div style={{ fontSize: '0.62rem', color: isSelected ? (isDayDanger ? '#991b1b' : '#065f46') : '#64748b', fontWeight: isSelected || isToday ? '900' : '600' }}>
+                      {isSelected ? '★ TARGET' : isToday ? 'Today' : item.date.slice(5)}
+                    </div>
+                    <div style={{
+                      fontSize: '0.85rem',
+                      fontWeight: '900',
+                      color: isDayDanger ? '#dc2626' : isDayWarning ? '#d97706' : '#0f172a',
+                      marginTop: '0.15rem'
+                    }}>
+                      {val}
+                    </div>
+                    <div style={{ fontSize: '0.6rem', color: '#64748b' }}>
+                      m³/s
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )
+      ) : (
+        <div style={{ marginTop: '1.2rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          {/* Observed Historical River Level Trend ONLY (Past 6 Hours / Past 7 Days) */}
+          <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '0.85rem 0.95rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.6rem' }}>
+              <div>
+                <div style={{ fontSize: '0.76rem', fontWeight: '800', color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                  River Level Trend (Observed Historical Data)
+                </div>
+                <div style={{ fontSize: '0.69rem', color: '#64748b', fontWeight: '600' }}>
+                  {trendMode === '6h'
+                    ? 'Actual timestamped river gauge/model observations from past 6 hours'
+                    : 'Actual historical daily river observations up to today'}
+                </div>
+              </div>
+
+              <div style={{ display: 'inline-flex', background: '#e2e8f0', padding: '2px', borderRadius: '7px' }}>
+                <button
+                  type="button"
+                  onClick={() => setTrendMode('6h')}
+                  style={{
+                    border: 'none',
+                    borderRadius: '5px',
+                    padding: '0.28rem 0.6rem',
+                    fontSize: '0.7rem',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    background: trendMode === '6h' ? '#ffffff' : 'transparent',
+                    color: trendMode === '6h' ? '#0284c7' : '#475569'
+                  }}
+                >
+                  Past 6 Hours
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTrendMode('7d')}
+                  style={{
+                    border: 'none',
+                    borderRadius: '5px',
+                    padding: '0.28rem 0.6rem',
+                    fontSize: '0.7rem',
+                    fontWeight: '800',
+                    cursor: 'pointer',
+                    background: trendMode === '7d' ? '#ffffff' : 'transparent',
+                    color: trendMode === '7d' ? '#0284c7' : '#475569'
+                  }}
+                >
+                  Past 7 Days
+                </button>
+              </div>
+            </div>
+
+            {activeTrendData.length === 0 ? (
+              <div style={{
+                padding: '1.1rem',
+                borderRadius: '8px',
+                background: '#ffffff',
+                border: '1px dashed #cbd5e1',
+                textAlign: 'center',
+                color: '#64748b',
+                fontSize: '0.76rem',
+                fontWeight: '600'
+              }}>
+                {trendMode === '6h'
+                  ? 'No timestamped 6-hour river observations recorded yet for this session. Past 6-hour readings populate from real observations without synthetic fill.'
+                  : 'Historical 7-day river records are currently unavailable from GloFAS.'}
+              </div>
+            ) : (
+              <div style={{ width: '100%', height: 170 }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={activeTrendData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="riverObservedGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#0284c7" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#0284c7" stopOpacity={0.03} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#475569' }} />
+                    <YAxis tick={{ fontSize: 10, fill: '#475569' }} unit=" m³/s" />
+                    <Tooltip
+                      formatter={(val) => [`${val} m³/s`, 'Observed']}
+                      labelFormatter={(lbl, payload) => payload?.[0]?.payload?.sub ? `${lbl} (${payload[0].payload.sub})` : lbl}
+                    />
+                    <ReferenceLine y={warningMark} stroke="#d97706" strokeDasharray="4 4" />
+                    <Area
+                      type="monotone"
+                      dataKey="value"
+                      stroke="#0284c7"
+                      strokeWidth={2.2}
+                      fill="url(#riverObservedGrad)"
+                      dot={{ r: 3.5, fill: '#0284c7' }}
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
             )}
           </div>
 
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(7, minmax(0, 1fr))',
-            gap: '0.35rem',
-            width: '100%'
-          }}>
-            {telemetry.forecast_7days.map((item, idx) => {
-              const val = item.discharge_max_m3s;
-              const isDayDanger = val >= dangerMark;
-              const isDayWarning = !isDayDanger && val >= warningMark;
-              const isSelected = item.is_selected_date || (telemetry.selected_date && item.date === telemetry.selected_date);
-              const isToday = !telemetry.is_historical && idx === 0;
-
-              return (
-                <div
-                  key={item.date}
-                  style={{
-                    background: isSelected
-                      ? (isDayDanger ? '#fee2e2' : '#f0fdf4')
-                      : (isDayDanger ? '#fff1f2' : isDayWarning ? '#fef3c7' : isToday ? '#f0fdf4' : '#f8fafc'),
-                    padding: '0.5rem 0.3rem',
-                    borderRadius: '8px',
-                    textAlign: 'center',
-                    border: isSelected
-                      ? `2px solid ${isDayDanger ? '#dc2626' : '#059669'}`
-                      : `1px solid ${isDayDanger ? '#fca5a5' : isDayWarning ? '#fde68a' : isToday ? '#86efac' : '#e2e8f0'}`,
-                    boxShadow: isSelected ? `0 2px 8px ${isDayDanger ? 'rgba(220,38,38,0.25)' : 'rgba(5,150,105,0.2)'}` : 'none',
-                    transform: isSelected ? 'scale(1.03)' : 'none',
-                    transition: 'all 0.2s ease',
-                    position: 'relative'
-                  }}
-                >
-                  <div style={{ fontSize: '0.62rem', color: isSelected ? (isDayDanger ? '#991b1b' : '#065f46') : '#64748b', fontWeight: isSelected || isToday ? '900' : '600' }}>
-                    {isSelected ? '★ TARGET' : isToday ? 'Today' : item.date.slice(5)}
-                  </div>
-                  <div style={{
-                    fontSize: '0.85rem',
-                    fontWeight: '900',
-                    color: isDayDanger ? '#dc2626' : isDayWarning ? '#d97706' : '#0f172a',
-                    marginTop: '0.15rem'
-                  }}>
-                    {val}
-                  </div>
-                  <div style={{ fontSize: '0.6rem', color: '#64748b' }}>
-                    m³/s
-                  </div>
+          {/* Separate Clearly Labeled Forecast Section (Never Mixed Into Historical Trend) */}
+          {futureDays.length > 0 && (
+            <div style={{ background: '#ffffff', border: '1px dashed #cbd5e1', borderRadius: '10px', padding: '0.75rem 0.9rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem', flexWrap: 'wrap', gap: '0.4rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <span style={{ fontSize: '0.72rem', fontWeight: '800', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                    7-Day River Forecast
+                  </span>
+                  <span style={{ fontSize: '0.62rem', fontWeight: '800', background: '#eef2ff', color: '#4338ca', border: '1px solid #c7d2fe', padding: '1px 6px', borderRadius: '4px' }}>
+                    PREDICTED (FUTURE)
+                  </span>
                 </div>
-              );
-            })}
-          </div>
+                {telemetry.peak_forecast_discharge > 0 && (
+                  <span style={{ fontSize: '0.68rem', color: '#64748b', fontWeight: '600' }}>
+                    Forecast Peak: <strong>{telemetry.peak_forecast_discharge} m³/s</strong> ({telemetry.peak_forecast_date})
+                  </span>
+                )}
+              </div>
+
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: `repeat(${Math.min(7, futureDays.length)}, minmax(0, 1fr))`,
+                gap: '0.35rem'
+              }}>
+                {futureDays.slice(0, 7).map((item) => {
+                  const val = item.discharge_max_m3s;
+                  const isDayDanger = val >= dangerMark;
+                  const isDayWarning = !isDayDanger && val >= warningMark;
+                  return (
+                    <div
+                      key={item.date}
+                      style={{
+                        background: isDayDanger ? '#fff1f2' : isDayWarning ? '#fefce8' : '#f8fafc',
+                        border: `1px dashed ${isDayDanger ? '#fca5a5' : isDayWarning ? '#fde68a' : '#cbd5e1'}`,
+                        borderRadius: '7px',
+                        padding: '0.42rem 0.25rem',
+                        textAlign: 'center'
+                      }}
+                    >
+                      <div style={{ fontSize: '0.6rem', color: '#64748b', fontWeight: '700' }}>
+                        {item.date.slice(5)}
+                      </div>
+                      <div style={{ fontSize: '0.8rem', fontWeight: '800', color: isDayDanger ? '#dc2626' : isDayWarning ? '#d97706' : '#334155', marginTop: '0.1rem' }}>
+                        {val}
+                      </div>
+                      <div style={{ fontSize: '0.56rem', color: '#64748b' }}>m³/s est.</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

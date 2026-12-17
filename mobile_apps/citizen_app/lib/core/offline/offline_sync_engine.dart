@@ -40,11 +40,10 @@ class SyncOpAttemptResult {
 class OfflineSyncEngine extends ChangeNotifier {
   OfflineSyncEngine({
     required OfflineDatabaseService database,
-    required ConnectivityService connectivity,
+    required this._connectivity,
     DateTime Function()? clock,
     this.maxRetries = 6,
   })  : _db = database,
-        _connectivity = connectivity,
         _clock = clock ?? DateTime.now {
     _connectivity.addOnReconnectListener(_handleReconnect);
   }

@@ -83,14 +83,22 @@ class MLModelService:
         Extracts and engineers the 14 features expected by the Random Forest model from Open-Meteo daily response.
         Supports optional target_date_str (YYYY-MM-DD) for historical observations.
         """
-        precip = open_meteo_daily.get('precipitation_sum', [0]*10)
-        temp_max = open_meteo_daily.get('temperature_2m_max', [30]*10)
-        temp_min = open_meteo_daily.get('temperature_2m_min', [24]*10)
-        wind = open_meteo_daily.get('wind_speed_10m_max', [15]*10)
-        et0 = open_meteo_daily.get('et0_fao_evapotranspiration', [3]*10)
+        def _num(val, default=0.0):
+            if val is None:
+                return float(default)
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return float(default)
+
+        precip = open_meteo_daily.get('precipitation_sum') or [0]*10
+        temp_max = open_meteo_daily.get('temperature_2m_max') or [30]*10
+        temp_min = open_meteo_daily.get('temperature_2m_min') or [24]*10
+        wind = open_meteo_daily.get('wind_speed_10m_max') or [15]*10
+        et0 = open_meteo_daily.get('et0_fao_evapotranspiration') or [3]*10
 
         n = len(precip)
-        times = open_meteo_daily.get('time', [])
+        times = open_meteo_daily.get('time') or []
         
         target_str = target_date_str if target_date_str else datetime.now().strftime("%Y-%m-%d")
 
@@ -106,23 +114,23 @@ class MLModelService:
         lag2_idx = max(0, lag1_idx - 1)
         lag3_idx = max(0, lag1_idx - 2)
 
-        rain_lag1 = float(precip[lag1_idx]) if lag1_idx < n else 0.0
-        rain_lag2 = float(precip[lag2_idx]) if lag2_idx < n else 0.0
-        rain_lag3 = float(precip[lag3_idx]) if lag3_idx < n else 0.0
+        rain_lag1 = _num(precip[lag1_idx], 0.0) if lag1_idx < n else 0.0
+        rain_lag2 = _num(precip[lag2_idx], 0.0) if lag2_idx < n else 0.0
+        rain_lag3 = _num(precip[lag3_idx], 0.0) if lag3_idx < n else 0.0
 
         rain_sum_3d = rain_lag1 + rain_lag2 + rain_lag3
         
         start_7d = max(0, lag1_idx - 6)
-        rain_sum_7d = float(sum(precip[start_7d:lag1_idx + 1]))
+        rain_sum_7d = float(sum(_num(v, 0.0) for v in precip[start_7d:lag1_idx + 1]))
 
         rain_change_1_2 = rain_lag1 - rain_lag2
 
-        hum_mean = open_meteo_daily.get('relative_humidity_2m_mean', [])
-        temp_max_lag1 = float(temp_max[lag1_idx]) if lag1_idx < len(temp_max) else 30.0
-        temp_min_lag1 = float(temp_min[lag1_idx]) if lag1_idx < len(temp_min) else 24.0
-        humidity_lag1 = float(hum_mean[lag1_idx]) if lag1_idx < len(hum_mean) else float(current_humidity)
-        wind_lag1 = float(wind[lag1_idx]) if lag1_idx < len(wind) else 15.0
-        et0_lag1 = float(et0[lag1_idx]) if lag1_idx < len(et0) else 3.0
+        hum_mean = open_meteo_daily.get('relative_humidity_2m_mean') or []
+        temp_max_lag1 = _num(temp_max[lag1_idx], 30.0) if lag1_idx < len(temp_max) else 30.0
+        temp_min_lag1 = _num(temp_min[lag1_idx], 24.0) if lag1_idx < len(temp_min) else 24.0
+        humidity_lag1 = _num(hum_mean[lag1_idx], current_humidity or 85.0) if lag1_idx < len(hum_mean) else _num(current_humidity, 85.0)
+        wind_lag1 = _num(wind[lag1_idx], 15.0) if lag1_idx < len(wind) else 15.0
+        et0_lag1 = _num(et0[lag1_idx], 3.0) if lag1_idx < len(et0) else 3.0
 
         if target_date_str:
             try:

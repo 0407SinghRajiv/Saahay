@@ -1,13 +1,16 @@
 import asyncio
+import logging
+import os
 import sys
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -16,6 +19,10 @@ from pydantic import BaseModel, Field
 _BACKEND_DIR = str(Path(__file__).resolve().parent)
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+logger = logging.getLogger("sahaay.api")
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 from ml_service import TALUKAS, ml_service
 from river_flood_service import (
@@ -45,6 +52,11 @@ from incident_workflow import (
     is_authority_role,
     sweep_stale_incidents,
     upsert_classification_rule,
+    validate_incident_coordinates,
+)
+from services.supabase_incident_store import (
+    fetch_public_incidents_from_supabase,
+    persist_incident_to_supabase,
 )
 
 _SERVER_STARTED_AT = time.time()
@@ -150,12 +162,55 @@ http_client = httpx.AsyncClient(
     headers={"User-Agent": "SAHAAY-Ratnagiri-Backend/2.0"},
 )
 
-# Fast in-memory cache for Open-Meteo responses to guarantee response times < 1-2s (and < 10ms for cached hits)
+# Fast in-memory cache for Open-Meteo responses with configurable expiration aligned to provider update cadence
 WEATHER_CACHE: Dict[str, Dict[str, Any]] = {}
-CACHE_TTL_SECONDS = 600  # 10-minute cache for live forecasts; historical data cached indefinitely
+WEATHER_LAST_META: Dict[str, Dict[str, Any]] = {}
+CACHE_TTL_SECONDS = max(30, int(os.getenv("WEATHER_CACHE_TTL_SECONDS", "900")))  # 15-min default matching Open-Meteo update interval
 
 # In-flight task deduplication (SingleFlight pattern) to prevent redundant concurrent API calls
 IN_FLIGHT_TASKS: Dict[str, asyncio.Task] = {}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return float(default)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _safe_round(val: Any, digits: int = 1, default: float = 0.0) -> float:
+    return round(_safe_float(val, default), digits)
+
+
+def _build_weather_meta(
+    cache_key: str,
+    *,
+    cached: bool,
+    stale: bool,
+    fetched_at: Optional[str] = None,
+    ts: Optional[float] = None,
+    stale_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    now_ts = time.time()
+    effective_ts = ts if ts is not None else now_ts
+    effective_fetched_at = fetched_at or datetime.fromtimestamp(effective_ts, tz=IST_TZ).isoformat()
+    expires_at = datetime.fromtimestamp(effective_ts + CACHE_TTL_SECONDS, tz=IST_TZ).isoformat()
+    status = "stale" if stale else ("cached" if cached else "live")
+    meta = {
+        "cached": cached,
+        "stale": stale,
+        "weather_status": status,
+        "fetched_at": effective_fetched_at,
+        "last_updated": effective_fetched_at,
+        "cache_ttl_seconds": CACHE_TTL_SECONDS,
+        "cache_expires_at": expires_at,
+        "stale_reason": stale_reason,
+        "provider": "Open-Meteo",
+    }
+    WEATHER_LAST_META[cache_key] = meta
+    return meta
 
 class PredictRequest(BaseModel):
     taluka: Optional[str] = "Ratnagiri"
@@ -183,28 +238,37 @@ def find_taluka(identifier: str):
             return t
     return None
 
-def format_weather_payload(t_info: dict, data: dict, date_str: Optional[str] = None) -> dict:
+def format_weather_payload(
+    t_info: dict,
+    data: dict,
+    date_str: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> dict:
     """Standardizes Open-Meteo raw JSON into the format expected by the frontend."""
-    current = data.get("current", {})
-    daily = data.get("daily", {})
-    hourly = data.get("hourly", {})
+    current = (data or {}).get("current") or {}
+    daily = (data or {}).get("daily") or {}
+    hourly = (data or {}).get("hourly") or {}
 
-    precip_sums = daily.get("precipitation_sum", [])
-    times = daily.get("time", [])
+    precip_sums = daily.get("precipitation_sum") or []
+    times = daily.get("time") or []
 
+    today_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d")
     if date_str and date_str in times:
         d_idx = times.index(date_str)
+        today_rainfall = precip_sums[d_idx] if d_idx < len(precip_sums) else current.get("precipitation", 0.0)
+    elif today_ist in times:
+        d_idx = times.index(today_ist)
         today_rainfall = precip_sums[d_idx] if d_idx < len(precip_sums) else current.get("precipitation", 0.0)
     else:
         today_rainfall = precip_sums[7] if len(precip_sums) > 7 else current.get("precipitation", 0.0)
 
-    hourly_time = hourly.get("time", [])
-    hourly_precip = hourly.get("precipitation", [])
-    hourly_temp = hourly.get("temperature_2m", [])
-    hourly_humidity = hourly.get("relative_humidity_2m", [])
+    hourly_time = hourly.get("time") or []
+    hourly_precip = hourly.get("precipitation") or []
+    hourly_temp = hourly.get("temperature_2m") or []
+    hourly_humidity = hourly.get("relative_humidity_2m") or []
 
     forecast_72h = []
-    now_str = current.get("time", "")
+    now_str = str(current.get("time") or "")
     now_normalized = now_str.replace(" ", "T")
     if len(now_normalized) >= 13:
         now_normalized = now_normalized[:13] + ":00"
@@ -215,39 +279,56 @@ def format_weather_payload(t_info: dict, data: dict, date_str: Optional[str] = N
     else:
         date_prefix = now_normalized[:10] if len(now_normalized) >= 10 else ""
         for idx, t_val in enumerate(hourly_time):
-            if date_prefix and t_val.startswith(date_prefix):
+            if date_prefix and str(t_val).startswith(date_prefix):
                 start_idx = idx
                 break
 
     for i in range(start_idx, min(start_idx + 72, len(hourly_time))):
-        time_val = hourly_time[i]
+        time_val = str(hourly_time[i] or "")
         formatted_time = time_val.replace("T", " ") if "T" in time_val else time_val
         forecast_72h.append({
             "time": formatted_time,
-            "rainfall": hourly_precip[i] if i < len(hourly_precip) else 0.0,
-            "temperature": hourly_temp[i] if i < len(hourly_temp) else 0.0,
-            "humidity": hourly_humidity[i] if i < len(hourly_humidity) else 0.0
+            "rainfall": _safe_float(hourly_precip[i] if i < len(hourly_precip) else 0.0, 0.0),
+            "temperature": _safe_float(hourly_temp[i] if i < len(hourly_temp) else 0.0, 0.0),
+            "humidity": _safe_float(hourly_humidity[i] if i < len(hourly_humidity) else 0.0, 0.0),
         })
 
-    return {
+    effective_meta = meta or {}
+    fetched_at = effective_meta.get("fetched_at") or datetime.now(IST_TZ).isoformat()
+    is_cached = bool(effective_meta.get("cached", False))
+    is_stale = bool(effective_meta.get("stale", False))
+    weather_status = effective_meta.get("weather_status") or ("stale" if is_stale else ("cached" if is_cached else "live"))
+
+    payload = {
         "taluka": t_info["name"],
         "lat": t_info["lat"],
         "long": t_info["long"],
         "current": {
-            "rainfall_24h": round(today_rainfall, 1),
-            "humidity": round(current.get("relative_humidity_2m", 80), 1),
-            "temperature": round(current.get("temperature_2m", 28), 1),
-            "wind_speed": round(current.get("wind_speed_10m", 12), 1),
-            "time": current.get("time", "")
+            "rainfall_24h": _safe_round(today_rainfall, 1, 0.0),
+            "humidity": _safe_round(current.get("relative_humidity_2m"), 1, 80.0),
+            "temperature": _safe_round(current.get("temperature_2m"), 1, 28.0),
+            "wind_speed": _safe_round(current.get("wind_speed_10m"), 1, 12.0),
+            "time": current.get("time", ""),
         },
         "forecast_72h": forecast_72h,
-        "raw_daily": daily
+        "raw_daily": daily,
+        "cached": is_cached,
+        "stale": is_stale,
+        "weather_status": weather_status,
+        "fetched_at": fetched_at,
+        "last_updated": fetched_at,
+        "cache_ttl_seconds": effective_meta.get("cache_ttl_seconds", CACHE_TTL_SECONDS),
+        "cache_expires_at": effective_meta.get("cache_expires_at"),
+        "stale_reason": effective_meta.get("stale_reason"),
+        "provider": effective_meta.get("provider", "Open-Meteo"),
     }
+    return payload
 
 async def _fetch_single_openmeteo(lat: float, long: float, date_str: Optional[str] = None) -> dict:
     """Internal fetcher for single location Open-Meteo data."""
     cache_key = f"{lat:.3f}_{long:.3f}_{date_str or 'live'}"
     now_ts = time.time()
+    fetched_iso = datetime.now(IST_TZ).isoformat()
 
     if date_str:
         try:
@@ -284,12 +365,22 @@ async def _fetch_single_openmeteo(lat: float, long: float, date_str: Optional[st
                             "wind_speed_10m": winds[t_idx] if t_idx < len(winds) else 12.0,
                             "time": date_str + " 12:00"
                         }
-                    WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": data}
+                    WEATHER_CACHE[cache_key] = {"ts": now_ts, "fetched_at": fetched_iso, "data": data}
+                    _build_weather_meta(cache_key, cached=False, stale=False, fetched_at=fetched_iso, ts=now_ts)
                     return data
         except Exception as e:
-            print(f"Error fetching historical archive for {date_str}: {e}")
+            logger.warning("Error fetching historical archive for %s: %s", date_str, e)
             if cache_key in WEATHER_CACHE:
-                return WEATHER_CACHE[cache_key]["data"]
+                prev = WEATHER_CACHE[cache_key]
+                _build_weather_meta(
+                    cache_key,
+                    cached=True,
+                    stale=True,
+                    fetched_at=prev.get("fetched_at"),
+                    ts=prev.get("ts"),
+                    stale_reason=str(e),
+                )
+                return prev["data"]
 
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
@@ -299,58 +390,84 @@ async def _fetch_single_openmeteo(lat: float, long: float, date_str: Optional[st
         f"&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration"
         f"&past_days=7&forecast_days=7&timezone=Asia%2FKolkata"
     )
-    last_err: Optional[Exception] = None
+    last_err: Optional[str] = None
     for attempt in range(3):
         try:
             res = await http_client.get(url)
             if res.status_code == 200:
                 data = res.json()
-                WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": data}
-                return data
-            if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                await asyncio.sleep(0.4 * (attempt + 1))
-                continue
-        except httpx.HTTPError as err:
-            last_err = err
+                if isinstance(data, dict) and not data.get("error"):
+                    fresh_ts = time.time()
+                    fresh_iso = datetime.now(IST_TZ).isoformat()
+                    WEATHER_CACHE[cache_key] = {"ts": fresh_ts, "fetched_at": fresh_iso, "data": data}
+                    _build_weather_meta(cache_key, cached=False, stale=False, fetched_at=fresh_iso, ts=fresh_ts)
+                    return data
+                last_err = str(data.get("reason") if isinstance(data, dict) else "Invalid Open-Meteo payload")
+            else:
+                last_err = f"Open-Meteo HTTP {res.status_code}"
+                if res.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(0.4 * (attempt + 1))
+                    continue
+        except (httpx.HTTPError, ValueError) as err:
+            last_err = str(err)
             if attempt < 2:
                 await asyncio.sleep(0.4 * (attempt + 1))
                 continue
-            if cache_key in WEATHER_CACHE:
-                return WEATHER_CACHE[cache_key]["data"]
-            print(f"Open-Meteo API connection error: {err}")
-            raise HTTPException(status_code=504, detail="Weather service network error. Please try again.")
 
     if cache_key in WEATHER_CACHE:
-        return WEATHER_CACHE[cache_key]["data"]
-    if last_err is not None:
-        raise HTTPException(status_code=504, detail="Weather service network error. Please try again.")
-    raise HTTPException(status_code=502, detail="Failed to fetch data from Open-Meteo API")
+        prev = WEATHER_CACHE[cache_key]
+        logger.warning("Serving stale cached weather for %s after upstream failure: %s", cache_key, last_err)
+        _build_weather_meta(
+            cache_key,
+            cached=True,
+            stale=True,
+            fetched_at=prev.get("fetched_at"),
+            ts=prev.get("ts"),
+            stale_reason=last_err or "External weather API unreachable",
+        )
+        return prev["data"]
 
-async def fetch_openmeteo_data(lat: float, long: float, date_str: Optional[str] = None) -> dict:
+    logger.error("Open-Meteo API failed with no cache for %s: %s", cache_key, last_err)
+    raise HTTPException(status_code=502, detail=f"Weather service error: {last_err or 'Open-Meteo unreachable'}")
+
+async def fetch_openmeteo_data(
+    lat: float,
+    long: float,
+    date_str: Optional[str] = None,
+    force_refresh: bool = False,
+) -> dict:
     """
     Thread-safe & deduplicated Open-Meteo fetcher.
-    If multiple callers request the same location at the same moment, only ONE request is sent.
+    Supports explicit `force_refresh=True` to bypass backend TTL cache independently of ML.
     """
     cache_key = f"{lat:.3f}_{long:.3f}_{date_str or 'live'}"
     now_ts = time.time()
 
-    # Fast cache hit (< 1ms)
-    if cache_key in WEATHER_CACHE:
+    # Fast cache hit (< 1ms) unless manual refresh requested
+    if not force_refresh and cache_key in WEATHER_CACHE:
         entry = WEATHER_CACHE[cache_key]
         if date_str or (now_ts - entry["ts"] < CACHE_TTL_SECONDS):
+            _build_weather_meta(
+                cache_key,
+                cached=True,
+                stale=False,
+                fetched_at=entry.get("fetched_at"),
+                ts=entry.get("ts"),
+            )
             return entry["data"]
 
     # Single-flight coalescing: await in-flight task if already running
-    if cache_key in IN_FLIGHT_TASKS:
-        return await IN_FLIGHT_TASKS[cache_key]
+    flight_key = f"{cache_key}:{'refresh' if force_refresh else 'norm'}"
+    if flight_key in IN_FLIGHT_TASKS:
+        return await IN_FLIGHT_TASKS[flight_key]
 
     task = asyncio.create_task(_fetch_single_openmeteo(lat, long, date_str))
-    IN_FLIGHT_TASKS[cache_key] = task
+    IN_FLIGHT_TASKS[flight_key] = task
     try:
         data = await task
         return data
     finally:
-        IN_FLIGHT_TASKS.pop(cache_key, None)
+        IN_FLIGHT_TASKS.pop(flight_key, None)
 
 HISTORICAL_FLOOD_PRESETS = {
     "2021-07-21": {
@@ -449,14 +566,18 @@ def check_and_create_ai_draft_alert(taluka_name: str, risk: dict, weather: dict,
             ALERTS_STORE.insert(0, ai_draft)
             print(f"[AI ALERT GENERATOR] Generated pending review alert {alert_id} for {taluka_name} (Prob: {prob}%, Rain: {rainfall_24h}mm)")
 
-async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
+async def fetch_all_talukas_batch(
+    date_str: Optional[str] = None,
+    force_refresh: bool = False,
+) -> dict:
     """
     HIGH-PERFORMANCE BATCH FETCHER:
     Uses Open-Meteo's native multi-location query to fetch all 9 talukas in ONE single HTTP request (~2-3s).
     Runs ML inference on all 9 talukas in memory (< 50ms).
-    Automatically populates the in-memory cache for all 9 talukas.
+    Isolates per-taluka failures and retains stale cache when upstream fails without fabricating data.
     """
     now_ts = time.time()
+    fetched_iso = datetime.now(IST_TZ).isoformat()
     lats = ",".join(str(t["lat"]) for t in TALUKAS)
     longs = ",".join(str(t["long"]) for t in TALUKAS)
 
@@ -483,9 +604,13 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
                     {"time": f"{date_str} 06:00", "rainfall": round(t_data["rainfall"] * 0.3, 1), "temperature": t_data["temp"] - 1},
                     {"time": f"{date_str} 12:00", "rainfall": round(t_data["rainfall"] * 0.45, 1), "temperature": t_data["temp"]},
                     {"time": f"{date_str} 18:00", "rainfall": round(t_data["rainfall"] * 0.25, 1), "temperature": t_data["temp"] - 1}
-                ]
+                ],
+                "cached": True,
+                "stale": False,
+                "weather_status": "historical_preset",
+                "fetched_at": fetched_iso,
+                "last_updated": fetched_iso,
             }
-            # Run real trained ML model inference on these historical features
             feat = {
                 "rain_lag1": t_data["rainfall"],
                 "rain_lag2": t_data["rainfall"] * 0.7,
@@ -507,41 +632,69 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
             risk["probability"] = max(risk.get("probability", 0), t_data.get("prob", 50.0))
             risk["risk_level"] = t_data.get("risk", "High")
             results[t["name"]] = {"weather": w_payload, "risk": risk}
-            
-            # Automatically generate AI draft alert for Authority review
             check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
 
-        return {"talukas": results, "cached": True, "preset_event": preset.get("event_name")}
+        return {
+            "talukas": results,
+            "errors": {},
+            "cached": True,
+            "stale": False,
+            "weather_status": "historical_preset",
+            "fetched_at": fetched_iso,
+            "preset_event": preset.get("event_name"),
+        }
 
-    # Check if all 9 are already in cache
-    all_cached = True
-    for t in TALUKAS:
-        k = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str or 'live'}"
-        if k not in WEATHER_CACHE:
-            all_cached = False
-            break
-        entry = WEATHER_CACHE[k]
-        if not date_str and (now_ts - entry["ts"] >= CACHE_TTL_SECONDS):
-            all_cached = False
-            break
-
+    # Check if all 9 are already in cache (unless force_refresh=True)
+    all_cached = not force_refresh
     if all_cached:
-        # Instant assembly from cache (< 10ms)
-        results = {}
         for t in TALUKAS:
             k = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str or 'live'}"
-            item_data = WEATHER_CACHE[k]["data"]
-            w_payload = format_weather_payload(t, item_data, date_str=date_str)
-            daily = item_data.get("daily", {})
-            curr_hum = item_data.get("current", {}).get("relative_humidity_2m", 85.0)
-            feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
-            risk = ml_service.predict(feat)
-            risk["taluka"] = t["name"]
-            results[t["name"]] = {"weather": w_payload, "risk": risk}
-            check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
-        return {"talukas": results, "cached": True}
+            if k not in WEATHER_CACHE:
+                all_cached = False
+                break
+            entry = WEATHER_CACHE[k]
+            if not date_str and (now_ts - entry["ts"] >= CACHE_TTL_SECONDS):
+                all_cached = False
+                break
 
-    # Fetch all 9 locations in 1 single Open-Meteo API query
+    if all_cached:
+        results = {}
+        taluka_errors: Dict[str, str] = {}
+        oldest_iso: Optional[str] = None
+        for t in TALUKAS:
+            k = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str or 'live'}"
+            try:
+                entry = WEATHER_CACHE[k]
+                item_data = entry["data"]
+                meta = _build_weather_meta(
+                    k,
+                    cached=True,
+                    stale=False,
+                    fetched_at=entry.get("fetched_at"),
+                    ts=entry.get("ts"),
+                )
+                oldest_iso = oldest_iso or meta["fetched_at"]
+                w_payload = format_weather_payload(t, item_data, date_str=date_str, meta=meta)
+                daily = item_data.get("daily", {}) if isinstance(item_data, dict) else {}
+                curr_hum = (item_data.get("current", {}) if isinstance(item_data, dict) else {}).get("relative_humidity_2m", 85.0)
+                feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
+                risk = ml_service.predict(feat)
+                risk["taluka"] = t["name"]
+                results[t["name"]] = {"weather": w_payload, "risk": risk}
+                check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
+            except Exception as exc:
+                logger.exception("Cached taluka assembly failed for %s", t["name"])
+                taluka_errors[t["name"]] = str(exc)
+        return {
+            "talukas": results,
+            "errors": taluka_errors,
+            "cached": True,
+            "stale": False,
+            "weather_status": "cached" if results else "unavailable",
+            "fetched_at": oldest_iso or fetched_iso,
+        }
+
+    # Historical archive batch query when past date is specified
     if date_str:
         try:
             target_dt = datetime.strptime(date_str, "%Y-%m-%d")
@@ -549,12 +702,10 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
             if target_dt.date() < today_dt.date():
                 start_dt = target_dt - timedelta(days=7)
                 end_dt = target_dt + timedelta(days=3)
-                start_str = start_dt.strftime("%Y-%m-%d")
-                end_str = end_dt.strftime("%Y-%m-%d")
                 url = (
                     f"https://archive-api.open-meteo.com/v1/archive?"
                     f"latitude={lats}&longitude={longs}"
-                    f"&start_date={start_str}&end_date={end_str}"
+                    f"&start_date={start_dt.strftime('%Y-%m-%d')}&end_date={end_dt.strftime('%Y-%m-%d')}"
                     f"&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration"
                     f"&hourly=precipitation,relative_humidity_2m,temperature_2m"
                     f"&timezone=Asia%2FKolkata"
@@ -564,38 +715,50 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
                     raw_data = res.json()
                     data_list = raw_data if isinstance(raw_data, list) else [raw_data]
                     results = {}
+                    taluka_errors = {}
                     for idx, t in enumerate(TALUKAS):
-                        item_data = data_list[idx] if idx < len(data_list) else {}
-                        daily = item_data.get("daily", {})
-                        times = daily.get("time", [])
-                        if date_str in times:
-                            t_idx = times.index(date_str)
-                            precips = daily.get("precipitation_sum", [])
-                            hums = daily.get("relative_humidity_2m_mean", [])
-                            tmaxs = daily.get("temperature_2m_max", [])
-                            winds = daily.get("wind_speed_10m_max", [])
-                            item_data["current"] = {
-                                "precipitation": precips[t_idx] if t_idx < len(precips) else 0.0,
-                                "relative_humidity_2m": hums[t_idx] if t_idx < len(hums) else 85.0,
-                                "temperature_2m": tmaxs[t_idx] if t_idx < len(tmaxs) else 28.0,
-                                "wind_speed_10m": winds[t_idx] if t_idx < len(winds) else 12.0,
-                                "time": date_str + " 12:00"
-                            }
-                        cache_key = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str}"
-                        WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": item_data}
+                        try:
+                            item_data = data_list[idx] if idx < len(data_list) and isinstance(data_list[idx], dict) else {}
+                            daily = item_data.get("daily", {})
+                            times = daily.get("time", [])
+                            if date_str in times:
+                                t_idx = times.index(date_str)
+                                precips = daily.get("precipitation_sum", [])
+                                hums = daily.get("relative_humidity_2m_mean", [])
+                                tmaxs = daily.get("temperature_2m_max", [])
+                                winds = daily.get("wind_speed_10m_max", [])
+                                item_data["current"] = {
+                                    "precipitation": precips[t_idx] if t_idx < len(precips) else 0.0,
+                                    "relative_humidity_2m": hums[t_idx] if t_idx < len(hums) else 85.0,
+                                    "temperature_2m": tmaxs[t_idx] if t_idx < len(tmaxs) else 28.0,
+                                    "wind_speed_10m": winds[t_idx] if t_idx < len(winds) else 12.0,
+                                    "time": date_str + " 12:00"
+                                }
+                            cache_key = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str}"
+                            WEATHER_CACHE[cache_key] = {"ts": now_ts, "fetched_at": fetched_iso, "data": item_data}
+                            meta = _build_weather_meta(cache_key, cached=False, stale=False, fetched_at=fetched_iso, ts=now_ts)
+                            w_payload = format_weather_payload(t, item_data, date_str=date_str, meta=meta)
+                            curr_hum = item_data.get("current", {}).get("relative_humidity_2m", 85.0)
+                            feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
+                            risk = ml_service.predict(feat)
+                            risk["taluka"] = t["name"]
+                            results[t["name"]] = {"weather": w_payload, "risk": risk}
+                            check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
+                        except Exception as exc:
+                            logger.exception("Archive taluka processing error for %s", t["name"])
+                            taluka_errors[t["name"]] = str(exc)
+                    return {
+                        "talukas": results,
+                        "errors": taluka_errors,
+                        "cached": False,
+                        "stale": False,
+                        "weather_status": "live" if results else "unavailable",
+                        "fetched_at": fetched_iso,
+                    }
+        except Exception as exc:
+            logger.warning("Batch archive query error for %s: %s", date_str, exc)
 
-                        w_payload = format_weather_payload(t, item_data, date_str=date_str)
-                        curr_hum = item_data.get("current", {}).get("relative_humidity_2m", 85.0)
-                        feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
-                        risk = ml_service.predict(feat)
-                        risk["taluka"] = t["name"]
-                        results[t["name"]] = {"weather": w_payload, "risk": risk}
-                        check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
-                    return {"talukas": results, "cached": False}
-        except Exception as e:
-            print(f"Batch archive query error: {e}")
-
-    # Default: Forecast query for all 9 talukas
+    # Default: Live multi-location query with retries, per-taluka error isolation & stale cache fallback
     url = (
         f"https://api.open-meteo.com/v1/forecast?"
         f"latitude={lats}&longitude={longs}"
@@ -604,27 +767,132 @@ async def fetch_all_talukas_batch(date_str: Optional[str] = None) -> dict:
         f"&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,et0_fao_evapotranspiration"
         f"&past_days=7&forecast_days=7&timezone=Asia%2FKolkata"
     )
-    res = await http_client.get(url)
-    if res.status_code == 200:
-        raw_data = res.json()
-        data_list = raw_data if isinstance(raw_data, list) else [raw_data]
-        results = {}
-        for idx, t in enumerate(TALUKAS):
-            item_data = data_list[idx] if idx < len(data_list) else {}
-            cache_key = f"{t['lat']:.3f}_{t['long']:.3f}_live"
-            WEATHER_CACHE[cache_key] = {"ts": now_ts, "data": item_data}
+    batch_err: Optional[str] = None
+    data_list: Optional[List[Dict[str, Any]]] = None
+    for attempt in range(2):
+        try:
+            res = await http_client.get(url)
+            if res.status_code == 200:
+                raw_data = res.json()
+                if isinstance(raw_data, list):
+                    data_list = raw_data
+                    break
+                if isinstance(raw_data, dict) and not raw_data.get("error"):
+                    data_list = [raw_data]
+                    break
+                batch_err = str(raw_data.get("reason") if isinstance(raw_data, dict) else "Invalid batch response")
+            else:
+                batch_err = f"Open-Meteo batch HTTP {res.status_code}"
+                if res.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+        except (httpx.HTTPError, ValueError, Exception) as exc:
+            batch_err = str(exc)
+            logger.warning("Open-Meteo batch fetch attempt %d failed: %s", attempt + 1, exc)
+            if attempt == 0:
+                await asyncio.sleep(0.5)
 
-            w_payload = format_weather_payload(t, item_data, date_str=date_str)
-            daily = item_data.get("daily", {})
-            curr_hum = item_data.get("current", {}).get("relative_humidity_2m", 85.0)
-            feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
-            risk = ml_service.predict(feat)
-            risk["taluka"] = t["name"]
-            results[t["name"]] = {"weather": w_payload, "risk": risk}
-            check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
-        return {"talukas": results, "cached": False}
-    else:
-        raise HTTPException(status_code=502, detail="Failed to fetch batch weather from Open-Meteo API")
+    results: Dict[str, Any] = {}
+    taluka_errors: Dict[str, str] = {}
+    any_stale = False
+    any_cached = False
+
+    if data_list is not None:
+        fresh_ts = time.time()
+        fresh_iso = datetime.now(IST_TZ).isoformat()
+        for idx, t in enumerate(TALUKAS):
+            cache_key = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str or 'live'}"
+            try:
+                item_data = data_list[idx] if idx < len(data_list) and isinstance(data_list[idx], dict) else None
+                if not item_data or item_data.get("error"):
+                    raise ValueError(item_data.get("reason") if isinstance(item_data, dict) else "Missing taluka weather item")
+                WEATHER_CACHE[cache_key] = {"ts": fresh_ts, "fetched_at": fresh_iso, "data": item_data}
+                meta = _build_weather_meta(cache_key, cached=False, stale=False, fetched_at=fresh_iso, ts=fresh_ts)
+                w_payload = format_weather_payload(t, item_data, date_str=date_str, meta=meta)
+                daily = item_data.get("daily", {})
+                curr_hum = (item_data.get("current") or {}).get("relative_humidity_2m", 85.0)
+                feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
+                risk = ml_service.predict(feat)
+                risk["taluka"] = t["name"]
+                results[t["name"]] = {"weather": w_payload, "risk": risk}
+                check_and_create_ai_draft_alert(t["name"], risk, w_payload, date_str=date_str)
+            except Exception as exc:
+                logger.exception("Per-taluka weather/ML processing error for %s", t["name"])
+                if cache_key in WEATHER_CACHE:
+                    prev = WEATHER_CACHE[cache_key]
+                    meta = _build_weather_meta(
+                        cache_key,
+                        cached=True,
+                        stale=True,
+                        fetched_at=prev.get("fetched_at"),
+                        ts=prev.get("ts"),
+                        stale_reason=str(exc),
+                    )
+                    any_stale = True
+                    any_cached = True
+                    prev_data = prev["data"]
+                    w_payload = format_weather_payload(t, prev_data, date_str=date_str, meta=meta)
+                    feat = ml_service.compute_features_from_openmeteo(t["name"], prev_data.get("daily", {}), (prev_data.get("current") or {}).get("relative_humidity_2m", 85.0), target_date_str=date_str)
+                    risk = ml_service.predict(feat)
+                    risk["taluka"] = t["name"]
+                    results[t["name"]] = {"weather": w_payload, "risk": risk}
+                else:
+                    taluka_errors[t["name"]] = str(exc)
+
+        return {
+            "talukas": results,
+            "errors": taluka_errors,
+            "cached": any_cached,
+            "stale": any_stale,
+            "weather_status": "stale" if any_stale else ("live" if results else "unavailable"),
+            "fetched_at": fresh_iso,
+        }
+
+    # Batch upstream failed completely: try concurrent per-taluka fetch / stale cache fallback without failing all 9
+    logger.error("Open-Meteo batch endpoint failed (%s). Falling back per taluka.", batch_err)
+
+    async def _fallback_taluka(t: dict):
+        cache_key = f"{t['lat']:.3f}_{t['long']:.3f}_{date_str or 'live'}"
+        item_data = await fetch_openmeteo_data(
+            t["lat"],
+            t["long"],
+            date_str=date_str,
+            **({"force_refresh": True} if force_refresh else {}),
+        )
+        meta = WEATHER_LAST_META.get(cache_key) or _build_weather_meta(cache_key, cached=True, stale=True, stale_reason=batch_err)
+        w_payload = format_weather_payload(t, item_data, date_str=date_str, meta=meta)
+        daily = item_data.get("daily", {}) if isinstance(item_data, dict) else {}
+        curr_hum = (item_data.get("current") or {}).get("relative_humidity_2m", 85.0) if isinstance(item_data, dict) else 85.0
+        feat = ml_service.compute_features_from_openmeteo(t["name"], daily, curr_hum, target_date_str=date_str)
+        risk = ml_service.predict(feat)
+        risk["taluka"] = t["name"]
+        return t["name"], w_payload, risk, meta
+
+    fallback_outcomes = await asyncio.gather(
+        *(_fallback_taluka(t) for t in TALUKAS),
+        return_exceptions=True,
+    )
+    for t, outcome in zip(TALUKAS, fallback_outcomes):
+        if isinstance(outcome, Exception):
+            taluka_errors[t["name"]] = str(outcome)
+        else:
+            name, w_payload, risk, meta = outcome
+            results[name] = {"weather": w_payload, "risk": risk}
+            if meta.get("stale"):
+                any_stale = True
+            if meta.get("cached"):
+                any_cached = True
+
+    return {
+        "talukas": results,
+        "errors": taluka_errors,
+        "cached": any_cached,
+        "stale": any_stale or bool(taluka_errors),
+        "weather_status": "unavailable" if not results else ("stale" if (any_stale or taluka_errors) else "live"),
+        "fetched_at": fetched_iso,
+        "upstream_error": batch_err,
+    }
 
 # Startup warmup runs via FastAPI lifespan so port binding and health checks stay non-blocking.
 
@@ -651,31 +919,62 @@ def get_talukas(response: Response):
     return TALUKAS
 
 @app.get("/all-talukas")
-async def get_all_talukas(date: Optional[str] = None):
+async def get_all_talukas(
+    response: Response,
+    date: Optional[str] = None,
+    refresh: bool = False,
+):
     """
     HIGH-PERFORMANCE BATCH ENDPOINT:
     Returns full weather & ML flood risk predictions for ALL 9 talukas in 1 request.
-    Average latency: 2-3s (fresh fetch) / < 10ms (cached).
+    Isolates per-taluka errors and never returns HTTP 500 on upstream hiccups.
     """
+    response.headers["Cache-Control"] = "no-store"
     start_time = time.perf_counter()
-    batch_res = await fetch_all_talukas_batch(date_str=date)
+    try:
+        batch_res = await fetch_all_talukas_batch(date_str=date, force_refresh=refresh)
+    except Exception as exc:
+        logger.exception("Unhandled error in /all-talukas: %s", exc)
+        elapsed_sec = round(time.perf_counter() - start_time, 3)
+        return {
+            "talukas": {},
+            "errors": {"district": str(exc)},
+            "response_time_sec": elapsed_sec,
+            "response_time_ms": round(elapsed_sec * 1000, 1),
+            "cached": False,
+            "stale": True,
+            "weather_status": "unavailable",
+            "fetched_at": datetime.now(IST_TZ).isoformat(),
+            "latency_status": "Degraded",
+        }
     elapsed_sec = round(time.perf_counter() - start_time, 3)
     elapsed_ms = round(elapsed_sec * 1000, 1)
 
     return {
-        "talukas": batch_res["talukas"],
+        "talukas": batch_res.get("talukas", {}),
+        "errors": batch_res.get("errors", {}),
         "response_time_sec": elapsed_sec,
         "response_time_ms": elapsed_ms,
         "cached": batch_res.get("cached", False),
-        "latency_status": "Optimal (< 3s SLA)" if elapsed_sec <= 3.0 else "Acceptable (< 5s)"
+        "stale": batch_res.get("stale", False),
+        "weather_status": batch_res.get("weather_status", "live"),
+        "fetched_at": batch_res.get("fetched_at"),
+        "upstream_error": batch_res.get("upstream_error"),
+        "latency_status": "Optimal (< 3s SLA)" if elapsed_sec <= 3.0 else "Acceptable (< 5s)",
     }
 
 @app.get("/weather/{taluka}")
-async def get_weather(taluka: str, date: Optional[str] = None):
+async def get_weather(
+    taluka: str,
+    response: Response,
+    date: Optional[str] = None,
+    refresh: bool = False,
+):
     """
     Fetches weather (rainfall, humidity, temperature, wind, forecast) 
-    for a given taluka from Open-Meteo API using lat/long. Supports historical date parameter.
+    for a given taluka from Open-Meteo API using lat/long. Supports manual refresh=true to bypass cache.
     """
+    response.headers["Cache-Control"] = "no-store"
     start_time = time.perf_counter()
     t_info = find_taluka(taluka)
     if not t_info:
@@ -685,6 +984,7 @@ async def get_weather(taluka: str, date: Optional[str] = None):
     if date and date in HISTORICAL_FLOOD_PRESETS:
         preset = HISTORICAL_FLOOD_PRESETS[date]
         t_data = preset["talukas"].get(t_info["name"], {"rainfall": 120.0, "humidity": 90.0, "temp": 26.0, "wind": 20.0, "prob": 45.0, "risk": "Medium"})
+        now_iso = datetime.now(IST_TZ).isoformat()
         payload = {
             "taluka": t_info["name"],
             "talukaId": t_info.get("id", t_info["name"].lower()),
@@ -703,14 +1003,26 @@ async def get_weather(taluka: str, date: Optional[str] = None):
                 {"hour": "+48h", "rainfall_mm": round(t_data["rainfall"] * 0.75, 1), "humidity_pct": max(80.0, t_data["humidity"] - 5), "temp_c": t_data["temp"] + 1, "condition": "Continuous Monsoon Downpour"},
                 {"hour": "+72h", "rainfall_mm": round(t_data["rainfall"] * 0.5, 1), "humidity_pct": max(75.0, t_data["humidity"] - 8), "temp_c": t_data["temp"] + 2, "condition": "Intermittent Heavy Showers"}
             ],
+            "cached": True,
+            "stale": False,
+            "weather_status": "historical_preset",
+            "fetched_at": now_iso,
+            "last_updated": now_iso,
             "response_time_sec": 0.005,
             "historical_simulation": True,
             "event_name": preset["event_name"]
         }
         return payload
 
-    data = await fetch_openmeteo_data(t_info["lat"], t_info["long"], date_str=date)
-    payload = format_weather_payload(t_info, data, date_str=date)
+    cache_key = f"{t_info['lat']:.3f}_{t_info['long']:.3f}_{date or 'live'}"
+    data = await fetch_openmeteo_data(
+        t_info["lat"],
+        t_info["long"],
+        date_str=date,
+        **({"force_refresh": True} if refresh else {}),
+    )
+    meta = WEATHER_LAST_META.get(cache_key)
+    payload = format_weather_payload(t_info, data, date_str=date, meta=meta)
     
     elapsed_sec = round(time.perf_counter() - start_time, 3)
     payload["response_time_sec"] = elapsed_sec
@@ -820,6 +1132,7 @@ async def get_citizen_dashboard_bundle(
     date: Optional[str] = None,
     include_shelters: bool = False,
     alerts_limit: int = Query(default=20, ge=1, le=100),
+    refresh: bool = False,
 ):
     """
     COMBINED CITIZEN DASHBOARD ENDPOINT:
@@ -842,14 +1155,20 @@ async def get_citizen_dashboard_bundle(
     async def _load_weather_and_ml():
         nonlocal weather_payload, prediction_payload, weather_cached
         cache_key = f"{t_info['lat']:.3f}_{t_info['long']:.3f}_{date or 'live'}"
-        weather_cached = cache_key in WEATHER_CACHE
-        data = await fetch_openmeteo_data(t_info["lat"], t_info["long"], date_str=date)
-        full_weather = format_weather_payload(t_info, data, date_str=date)
+        data = await fetch_openmeteo_data(
+            t_info["lat"],
+            t_info["long"],
+            date_str=date,
+            **({"force_refresh": True} if refresh else {}),
+        )
+        meta = WEATHER_LAST_META.get(cache_key)
+        weather_cached = bool(meta.get("cached")) if meta else (cache_key in WEATHER_CACHE)
+        full_weather = format_weather_payload(t_info, data, date_str=date, meta=meta)
         # Strip heavy raw_daily array for mobile bandwidth optimization
         weather_payload = {k: v for k, v in full_weather.items() if k != "raw_daily"}
 
-        daily = data.get("daily", {})
-        curr_hum = data.get("current", {}).get("relative_humidity_2m", 85.0)
+        daily = data.get("daily", {}) if isinstance(data, dict) else {}
+        curr_hum = (data.get("current", {}) if isinstance(data, dict) else {}).get("relative_humidity_2m", 85.0)
         feat = ml_service.compute_features_from_openmeteo(
             taluka_name,
             daily,
@@ -873,6 +1192,7 @@ async def get_citizen_dashboard_bundle(
             lon=t_info["long"],
             taluka=taluka_name,
             date=date,
+            **({"refresh": True} if refresh else {}),
         )
 
     results = await asyncio.gather(
@@ -905,7 +1225,7 @@ async def get_citizen_dashboard_bundle(
     bundle: Dict[str, Any] = {
         "taluka": taluka_name,
         "talukaId": t_info.get("id", taluka_name.lower()),
-        "server_time": datetime.now().isoformat(),
+        "server_time": datetime.now(IST_TZ).isoformat(),
         "weather": weather_payload,
         "river_telemetry": river_payload,
         "prediction": prediction_payload,
@@ -921,7 +1241,7 @@ async def get_citizen_dashboard_bundle(
     if include_shelters:
         bundle["shelters"] = [s for s in SHELTERS_STORE if matches_taluka(s, taluka_name)]
 
-    response.headers["Cache-Control"] = "private, max-age=60"
+    response.headers["Cache-Control"] = "no-store"
     return bundle
 
 
@@ -1164,6 +1484,7 @@ class IncidentClassifyRequest(BaseModel):
     severity: str = "Moderate"
     title: str = ""
     description: str = ""
+    supporting_info: str = ""
     threat_to_safety: bool = False
     immediate_public_awareness: bool = False
 
@@ -2354,12 +2675,13 @@ def verify_damage_photo(photo_id: str, req: DamagePhotoVerifyRequest):
 
 @app.post("/incidents/classify")
 def classify_incident_endpoint(req: IncidentClassifyRequest):
-    """Server-side risk classification evaluating category, severity, safety threat, and public awareness."""
+    """Server-side risk classification evaluating category, severity, and incident description/context."""
     return classify_incident(
         category=req.category,
         severity=req.severity,
         title=req.title,
         description=req.description,
+        supporting_info=req.supporting_info,
         threat_to_safety=req.threat_to_safety,
         immediate_public_awareness=req.immediate_public_awareness,
     )
@@ -2396,20 +2718,58 @@ def check_duplicate_incidents_endpoint(req: IncidentDuplicateCheckRequest):
     return {"duplicates": matches, "count": len(matches)}
 
 @app.post("/incidents/report")
-def report_incident_workflow(
+async def report_incident_workflow(
     req: IncidentReportRequest,
     x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
 ):
-    """Submits a citizen incident with server-side classification, duplicate linking, and instant critical map visibility."""
+    """
+    Submits a citizen incident with centralized server-side flood classification,
+    coordinate validation, duplicate prevention, Supabase persistence, and instant citizen-map publishing.
+    """
     dedup_key = req.client_request_id or x_idempotency_key
     existing = _check_idempotency("incident_report", dedup_key)
     if existing is not None:
         return {**existing, "deduplicated": True}
 
+    clean_category = (req.category or "").strip()
+    clean_desc = (req.description or "").strip()
+    clean_title = (req.title or "").strip()
+    if not clean_category or (not clean_desc and not clean_title):
+        raise HTTPException(
+            status_code=422,
+            detail="Incident category and description/title are required.",
+        )
+
     t_info = find_taluka(req.talukaId or req.taluka)
-    taluka_name = t_info["name"] if t_info else req.taluka
-    resolved_lat = req.lat if req.lat is not None else (t_info["lat"] if t_info else None)
-    resolved_lng = req.long if req.long is not None else (t_info["long"] if t_info else None)
+    taluka_name = t_info["name"] if t_info else (req.taluka or "Chiplun")
+
+    classification = classify_incident(
+        category=clean_category,
+        severity=req.severity,
+        title=clean_title or clean_category,
+        description=clean_desc,
+        supporting_info=req.supporting_info or "",
+        threat_to_safety=req.threat_to_safety,
+        immediate_public_awareness=req.immediate_public_awareness,
+    )
+
+    if req.lat is not None or req.long is not None:
+        coords_ok, resolved_lat, resolved_lng, coord_err = validate_incident_coordinates(
+            req.lat,
+            req.long,
+            require_valid=True,
+        )
+        if not coords_ok:
+            raise HTTPException(status_code=422, detail=coord_err)
+    elif classification.get("public_map_visible"):
+        raise HTTPException(
+            status_code=422,
+            detail="Valid latitude and longitude coordinates are required before publishing a flood emergency to the citizen map.",
+        )
+    else:
+        resolved_lat = t_info["lat"] if t_info else None
+        resolved_lng = t_info["long"] if t_info else None
 
     result = create_incident_record(
         {
@@ -2417,9 +2777,9 @@ def report_incident_workflow(
             "reference_id": req.reference_id,
             "user_id": req.user_id,
             "client_request_id": dedup_key,
-            "category": req.category,
-            "title": req.title or req.category,
-            "description": req.description,
+            "category": clean_category,
+            "title": clean_title or clean_category,
+            "description": clean_desc,
             "severity": req.severity,
             "taluka": taluka_name,
             "talukaId": t_info.get("id", taluka_name.lower()) if t_info else (req.talukaId or "chiplun"),
@@ -2438,26 +2798,69 @@ def report_incident_workflow(
             "created_at": req.created_at,
         }
     )
-    payload = {"success": True, "deduplicated": False, **result}
+
+    if result.get("duplicate_prevented"):
+        return {
+            "success": False,
+            "deduplicated": True,
+            **result,
+        }
+
+    supabase_sync = await persist_incident_to_supabase(
+        http_client,
+        result["incident"],
+        user_bearer_token=authorization,
+    )
+    payload = {
+        "success": True,
+        "deduplicated": False,
+        **result,
+        "supabase_sync": supabase_sync,
+    }
     _store_idempotency("incident_report", dedup_key, payload)
     return payload
 
 @app.get("/incidents/map")
-def get_public_map_incidents(
+async def get_public_map_incidents(
+    response: Response,
     taluka: Optional[str] = None,
     include_resolved: bool = True,
 ):
-    """Returns ONLY map-eligible incidents (`community_reported`, `verified`, `in_progress`, optionally `resolved`)."""
+    """Returns map-eligible incidents (`community_reported`, `verified`, `in_progress`, optionally `resolved`) from live backend + Supabase."""
+    response.headers["Cache-Control"] = "no-store"
     sweep_stale_incidents()
     allowed = set(PUBLIC_MAP_STATUSES)
     if not include_resolved:
         allowed.discard("resolved")
-    items = [
+
+    local_items = [
         evaluate_staleness(dict(inc))
         for inc in INCIDENTS_WORKFLOW_STORE
         if inc.get("status") in allowed and (not taluka or matches_taluka(inc, taluka))
     ]
-    return {"incidents": items, "count": len(items)}
+    supabase_items = await fetch_public_incidents_from_supabase(
+        http_client,
+        taluka=taluka,
+        include_resolved=include_resolved,
+    )
+
+    merged: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for item in [*local_items, *supabase_items]:
+        item_id = str(item.get("id") or "").strip()
+        ref_id = str(item.get("reference_id") or "").strip()
+        if item_id and item_id in seen_keys:
+            continue
+        if ref_id and ref_id in seen_keys:
+            continue
+        if item_id:
+            seen_keys.add(item_id)
+        if ref_id:
+            seen_keys.add(ref_id)
+        merged.append(item)
+
+    merged.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return {"incidents": merged, "count": len(merged)}
 
 @app.get("/incidents/authority-queue")
 def get_authority_incident_queue(
@@ -2576,25 +2979,34 @@ def trigger_stale_sweep():
 @app.get("/river-telemetry/{taluka}")
 async def get_river_telemetry(
     taluka: str,
+    response: Response,
     lat: Optional[float] = None,
     lon: Optional[float] = None,
-    date: Optional[str] = None
+    date: Optional[str] = None,
+    refresh: bool = False,
 ):
     """
     Returns real-time or historical ECMWF GloFAS river water flow, peak discharge & flood risk for the specified taluka basin.
     """
+    response.headers["Cache-Control"] = "no-store"
     t_info = find_taluka(taluka)
     target_lat = lat if lat is not None else (t_info["lat"] if t_info else None)
     target_lon = lon if lon is not None else (t_info["long"] if t_info else None)
-    
-    telemetry = await fetch_river_flood_forecast(lat=target_lat, lon=target_lon, taluka=taluka, date=date)
-    
-    current_discharge = telemetry.get("current_peak_discharge", 0.0)
+
+    telemetry = await fetch_river_flood_forecast(
+        lat=target_lat,
+        lon=target_lon,
+        taluka=taluka,
+        date=date,
+        **({"refresh": True} if refresh else {}),
+    )
+
+    current_discharge = telemetry.get("current_peak_discharge")
+    effective_discharge = float(current_discharge) if isinstance(current_discharge, (int, float)) else 0.0
     warning_thresh = telemetry.get("warning_threshold_m3s", 45.0)
     danger_thresh = telemetry.get("danger_threshold_m3s", 100.0)
     current_status = telemetry.get("current_status", "NORMAL")
-    
-    # Print/log the actual values being compared right before decision is made
+
     print(
         f"[ALERT DECISION] Taluka: {taluka} | "
         f"Current Discharge: {current_discharge} m³/s | "
@@ -2602,14 +3014,25 @@ async def get_river_telemetry(
         f"Danger Threshold: {danger_thresh} m³/s | "
         f"Evaluated Status: {current_status}"
     )
-    
-    # Strictly evaluate CURRENT discharge against threshold:
-    # If below threshold, current_status is NORMAL and NO alert row is created.
-    if current_status in ["WARNING", "DANGER"] and current_discharge >= warning_thresh:
+
+    if (
+        isinstance(current_discharge, (int, float))
+        and current_status in ["WARNING", "DANGER"]
+        and effective_discharge >= warning_thresh
+    ):
         taluka_key = telemetry["taluka_id"]
-        existing_draft = next((a for a in ALERTS_STORE if a.get("talukaId") == taluka_key and a.get("trigger_source", "").startswith("Copernicus GloFAS") and a.get("status") in ["pending_review", "broadcasted"]), None)
+        existing_draft = next(
+            (
+                a
+                for a in ALERTS_STORE
+                if a.get("talukaId") == taluka_key
+                and a.get("trigger_source", "").startswith("Copernicus GloFAS")
+                and a.get("status") in ["pending_review", "broadcasted"]
+            ),
+            None,
+        )
         if not existing_draft:
-            is_danger = current_status == "DANGER" or current_discharge >= danger_thresh
+            is_danger = current_status == "DANGER" or effective_discharge >= danger_thresh
             new_id = f"ALT-{len(ALERTS_STORE) + 101}"
             draft_alert = {
                 "id": new_id,
@@ -2619,28 +3042,45 @@ async def get_river_telemetry(
                 "risk_level": "High" if is_danger else "Medium",
                 "severity": "CRITICAL" if is_danger else "WARNING",
                 "status": "pending_review",
-                "message": f"GloFAS Telemetry reports {telemetry['river_basin']} current flow reaching {current_discharge} m³/s (Threshold: {danger_thresh if is_danger else warning_thresh} m³/s). Immediate review required before public SMS broadcast.",
+                "message": f"GloFAS Telemetry reports {telemetry['river_basin']} current flow reaching {effective_discharge} m³/s (Threshold: {danger_thresh if is_danger else warning_thresh} m³/s). Immediate review required before public SMS broadcast.",
                 "ai_confidence": 0.94,
                 "trigger_source": "Copernicus GloFAS (ECMWF) River Telemetry",
-                "created_at": datetime.now().isoformat(),
+                "created_at": datetime.now(IST_TZ).isoformat(),
                 "broadcast_at": None,
                 "shelter_destination": f"{telemetry['taluka']} Central Flood Shelter",
                 "helpline": "02352-222233",
-                "broadcasted_by": None
+                "broadcasted_by": None,
             }
             ALERTS_STORE.insert(0, draft_alert)
             print(f"[ALERT CREATED] Queued pending verification draft {new_id} for {telemetry['taluka']}")
-    else:
-        print(f"[NO ALERT CREATED] Current discharge {current_discharge} m³/s is below warning mark ({warning_thresh} m³/s) and danger mark ({danger_thresh} m³/s) for {taluka}.")
-            
+
     return telemetry
 
 @app.get("/river-telemetry")
-async def get_all_river_telemetry(date: Optional[str] = None):
+async def get_all_river_telemetry(
+    response: Response,
+    date: Optional[str] = None,
+    refresh: bool = False,
+):
     """
     Returns district-wide river water level telemetry across all 9 taluka basins in Ratnagiri District for live or historical date.
     """
-    return await fetch_all_river_flood_forecasts(date=date)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await fetch_all_river_flood_forecasts(
+            date=date,
+            **({"refresh": True} if refresh else {}),
+        )
+    except Exception as exc:
+        logger.exception("Unhandled error in /river-telemetry: %s", exc)
+        return {
+            "district": "Ratnagiri District",
+            "total_basins": len(RIVER_BASINS),
+            "unavailable_basins": len(RIVER_BASINS),
+            "basins": {},
+            "errors": {"district": str(exc)},
+            "timestamp": datetime.now(IST_TZ).isoformat(),
+        }
 
 @app.post("/river-telemetry/dispatch-sms-whatsapp")
 def dispatch_river_emergency_broadcast(req: RiverEmergencyDispatchPayload):

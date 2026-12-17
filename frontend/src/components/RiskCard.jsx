@@ -1,10 +1,17 @@
 import React from 'react';
 import { Activity, ShieldAlert, ShieldCheck, CheckCircle2 } from 'lucide-react';
 
-export const RiskCard = ({ riskData, loading, talukaName, selectedTaluka }) => {
+export const RiskCard = ({ riskData, weatherData, loading, talukaName, selectedTaluka }) => {
   const activeTaluka = (talukaName || selectedTaluka || 'Ratnagiri').toUpperCase();
   const riskLevel = riskData?.risk_level || 'Low';
   const probability = riskData?.probability ?? 0;
+  const isStaleWeather = Boolean(weatherData?.stale);
+  const isCachedWeather = Boolean(weatherData?.cached);
+  const feedBadge = isStaleWeather
+    ? { label: 'Stale Feed', bg: '#fef3c7', color: '#92400e', border: '#fcd34d' }
+    : isCachedWeather
+      ? { label: 'Cached Weather Feed', bg: '#e0f2fe', color: '#0369a1', border: '#bae6fd' }
+      : { label: 'Live Weather & ML Feed', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' };
 
   const getRiskDetails = () => {
     switch (riskLevel) {
@@ -53,15 +60,15 @@ export const RiskCard = ({ riskData, loading, talukaName, selectedTaluka }) => {
                 gap: '0.3rem',
                 fontSize: '0.68rem',
                 fontWeight: '700',
-                color: '#047857',
-                background: '#ecfdf5',
-                border: '1px solid #a7f3d0',
+                color: feedBadge.color,
+                background: feedBadge.bg,
+                border: `1px solid ${feedBadge.border}`,
                 padding: '0.15rem 0.45rem',
                 borderRadius: '4px'
               }}
             >
               <CheckCircle2 size={11} />
-              <span>Live Sensor Feed</span>
+              <span>{feedBadge.label}</span>
             </span>
           </div>
           <h2 id="risk-card-heading" className="risk-card-title">

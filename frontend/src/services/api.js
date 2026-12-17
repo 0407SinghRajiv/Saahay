@@ -65,11 +65,17 @@ export const fetchTalukas = async () => {
 };
 
 // --- WEATHER & RISK ML ---
-export const fetchWeather = async (taluka, date = '') => {
-  const url = date
-    ? `/weather/${encodeURIComponent(taluka)}?date=${encodeURIComponent(date)}`
+export const fetchWeather = async (taluka, date = '', { refresh = false } = {}) => {
+  const params = new URLSearchParams();
+  if (date) params.set('date', date);
+  if (refresh) params.set('refresh', 'true');
+  const qs = params.toString();
+  const url = qs
+    ? `/weather/${encodeURIComponent(taluka)}?${qs}`
     : `/weather/${encodeURIComponent(taluka)}`;
-  const response = await API.get(url);
+  const response = await API.get(url, {
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+  });
   return response.data;
 };
 
@@ -79,15 +85,21 @@ export const predictRisk = async (taluka, date = '') => {
   return response.data;
 };
 
-export const fetchAllTalukasBatch = async (date = '') => {
-  const url = date ? `/all-talukas?date=${encodeURIComponent(date)}` : '/all-talukas';
-  const response = await API.get(url);
+export const fetchAllTalukasBatch = async (date = '', { refresh = false } = {}) => {
+  const params = new URLSearchParams();
+  if (date) params.set('date', date);
+  if (refresh) params.set('refresh', 'true');
+  const qs = params.toString();
+  const url = qs ? `/all-talukas?${qs}` : '/all-talukas';
+  const response = await API.get(url, {
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+  });
   return response.data;
 };
 
-export const fetchAllTalukaData = async (talukas, date = '') => {
+export const fetchAllTalukaData = async (talukas, date = '', { refresh = false } = {}) => {
   try {
-    const batchData = await fetchAllTalukasBatch(date);
+    const batchData = await fetchAllTalukasBatch(date, { refresh });
     if (batchData && batchData.talukas && Object.keys(batchData.talukas).length > 0) {
       return batchData.talukas;
     }
@@ -100,14 +112,14 @@ export const fetchAllTalukaData = async (talukas, date = '') => {
     talukas.map(async (t) => {
       try {
         const [weather, risk] = await Promise.all([
-          fetchWeather(t.name, date),
+          fetchWeather(t.name, date, { refresh }),
           predictRisk(t.name, date)
         ]);
         results[t.name] = { weather, risk };
       } catch (err) {
         console.error(`Failed to fetch data for ${t.name}`, err);
         results[t.name] = {
-          weather: { current: { rainfall_24h: 0, humidity: 0, temperature: 0 } },
+          weather: { current: { rainfall_24h: 0, humidity: 0, temperature: 0 }, weather_status: 'unavailable', stale: true },
           risk: { risk_level: 'Low', probability: 0 }
         };
       }
@@ -417,23 +429,40 @@ export const fetchDamagePhotos = async (taluka = '') => {
   }
 };
 
+export const checkDuplicateIncidents = async ({ category, lat, long, radius_meters = 250, window_minutes = 120 }) => {
+  try {
+    const res = await API.post('/incidents/check-duplicates', {
+      category,
+      lat,
+      long,
+      radius_meters,
+      window_minutes
+    });
+    return res.data;
+  } catch {
+    return { duplicates: [], count: 0 };
+  }
+};
+
+export const submitIncidentReport = async (reportData, accessToken = null) => {
+  const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined;
+  const res = await API.post('/incidents/report', reportData, {
+    headers,
+    timeout: 12000
+  });
+  return res.data;
+};
+
 export const fetchPublicMapIncidents = async (taluka = '') => {
   const byId = new Map();
   try {
-    const sbRows = await fetchPublicMapIncidentsSupabase(taluka);
-    for (const r of sbRows) {
-      if (r?.id) byId.set(r.id, r);
-    }
-  } catch {
-    // Ignore if Supabase unavailable
-  }
-
-  try {
     const url = taluka ? `/incidents/map?taluka=${encodeURIComponent(taluka)}` : '/incidents/map';
-    const res = await API.get(url);
+    const res = await API.get(url, {
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+    });
     const apiRows = Array.isArray(res.data?.incidents) ? res.data.incidents : [];
     for (const r of apiRows) {
-      if (r?.id && !byId.has(r.id)) {
+      if (r?.id) {
         byId.set(r.id, {
           ...r,
           lat: r.latitude ?? r.lat,
@@ -443,7 +472,18 @@ export const fetchPublicMapIncidents = async (taluka = '') => {
       }
     }
   } catch {
-    // Offline/cold start fallback uses Supabase + cached rows
+    // Fallback to direct Supabase query below
+  }
+
+  try {
+    const sbRows = await fetchPublicMapIncidentsSupabase(taluka);
+    for (const r of sbRows) {
+      if (r?.id && !byId.has(r.id)) {
+        byId.set(r.id, r);
+      }
+    }
+  } catch {
+    // Ignore if Supabase unavailable
   }
   return Array.from(byId.values());
 };
@@ -562,7 +602,7 @@ export const fetchSimulationData = async (taluka = 'Chiplun', timestep = 0) => {
 };
 
 // --- ECMWF GloFAS RIVER TELEMETRY & FLOOD EARLY WARNING ---
-export const fetchRiverTelemetry = async (taluka = 'Chiplun', lat, lon, date = null) => {
+export const fetchRiverTelemetry = async (taluka = 'Chiplun', lat, lon, date = null, { refresh = false } = {}) => {
   try {
     let url = `/river-telemetry/${encodeURIComponent(taluka)}`;
     const params = [];
@@ -572,85 +612,32 @@ export const fetchRiverTelemetry = async (taluka = 'Chiplun', lat, lon, date = n
     if (date) {
       params.push(`date=${encodeURIComponent(date)}`);
     }
+    if (refresh) {
+      params.push(`refresh=true`);
+    }
     if (params.length > 0) {
       url += `?${params.join('&')}`;
     }
-    const res = await API.get(url);
+    const res = await API.get(url, {
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+    });
     return res.data;
   } catch (err) {
-    console.warn(`Fallback for river telemetry ${taluka}:`, err);
-    // Direct browser fetch to Open-Meteo GloFAS API if local backend is restarting
-    try {
-      const targetLat = lat || (taluka.toLowerCase() === 'chiplun' ? 17.53 : 16.99);
-      const targetLon = lon || (taluka.toLowerCase() === 'chiplun' ? 73.52 : 73.30);
-      let glofasUrl = `https://flood-api.open-meteo.com/v1/flood?latitude=${targetLat}&longitude=${targetLon}&daily=river_discharge,river_discharge_mean,river_discharge_max`;
-      if (date) {
-        const dt = new Date(date);
-        const startDt = new Date(dt.getTime() - 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-        const endDt = new Date(dt.getTime() + 4 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-        glofasUrl += `&start_date=${startDt}&end_date=${endDt}`;
-      } else {
-        glofasUrl += `&forecast_days=7`;
-      }
-      const res = await axios.get(glofasUrl);
-      const daily = res.data?.daily || {};
-      const dates = daily.time || [];
-      const maxDischarges = daily.river_discharge_max || [];
-      const warningMark = 50.0;
-      const dangerMark = 120.0;
-
-      const timeline = dates.map((d, i) => {
-        const val = maxDischarges[i] || 0;
-        return {
-          date: d,
-          discharge_max_m3s: Number(val.toFixed(2)),
-          liters_per_second: Math.round(val * 1000),
-          status: val >= dangerMark ? 'DANGER' : val >= warningMark ? 'WARNING' : 'NORMAL',
-          color: val >= dangerMark ? '#dc2626' : val >= warningMark ? '#d97706' : '#16a34a',
-          is_selected_date: d === date
-        };
-      });
-
-      const selectedItem = date ? timeline.find(t => t.date === date) : null;
-      const current = selectedItem ? selectedItem.discharge_max_m3s : (timeline[0]?.discharge_max_m3s || 12.0);
-      return {
-        taluka: taluka.charAt(0).toUpperCase() + taluka.slice(1),
-        taluka_id: taluka.toLowerCase(),
-        river_basin: `${taluka} River Basin`,
-        selected_date: date,
-        is_historical: Boolean(date),
-        current_peak_discharge: current,
-        current_liters_per_sec: Math.round(current * 1000),
-        current_status: current >= dangerMark ? 'DANGER' : current >= warningMark ? 'WARNING' : 'NORMAL',
-        max_risk_level: timeline.some(t => t.status === 'DANGER') ? 'DANGER' : timeline.some(t => t.status === 'WARNING') ? 'WARNING' : 'NORMAL',
-        warning_threshold_m3s: warningMark,
-        danger_threshold_m3s: dangerMark,
-        provider: 'Copernicus GloFAS / ECMWF via Open-Meteo',
-        forecast_7days: timeline
-      };
-    } catch {
-      return {
-        taluka: taluka.charAt(0).toUpperCase() + taluka.slice(1),
-        taluka_id: taluka.toLowerCase(),
-        river_basin: `${taluka} River Basin`,
-        selected_date: date,
-        is_historical: Boolean(date),
-        current_peak_discharge: 14.2,
-        current_liters_per_sec: 14200,
-        current_status: 'NORMAL',
-        max_risk_level: 'NORMAL',
-        warning_threshold_m3s: 50.0,
-        danger_threshold_m3s: 120.0,
-        forecast_7days: []
-      };
-    }
+    console.warn(`River telemetry backend unreachable for ${taluka}:`, err);
+    throw err;
   }
 };
 
-export const fetchAllRiverTelemetry = async (date = null) => {
+export const fetchAllRiverTelemetry = async (date = null, { refresh = false } = {}) => {
   try {
-    const url = date ? `/river-telemetry?date=${encodeURIComponent(date)}` : '/river-telemetry';
-    const res = await API.get(url);
+    const params = new URLSearchParams();
+    if (date) params.set('date', date);
+    if (refresh) params.set('refresh', 'true');
+    const qs = params.toString();
+    const url = qs ? `/river-telemetry?${qs}` : '/river-telemetry';
+    const res = await API.get(url, {
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+    });
     return res.data;
   } catch (err) {
     console.warn('Failed to fetch all river telemetry from backend:', err);

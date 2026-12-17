@@ -12,8 +12,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sahaay_citizen/core/camera/camera_capture_service.dart';
 import 'package:sahaay_citizen/core/offline/connectivity_service.dart';
 import 'package:sahaay_citizen/core/offline/offline_database_service.dart';
-import 'package:sahaay_citizen/core/offline/offline_sync_engine.dart';
-import 'package:sahaay_citizen/core/offline/sync_queue_models.dart';
 import 'package:sahaay_citizen/core/theme/app_theme.dart';
 import 'package:sahaay_citizen/features/authentication/data/models/citizen_user_model.dart';
 import 'package:sahaay_citizen/features/incidents/data/repositories/incident_repository.dart';

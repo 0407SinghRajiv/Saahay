@@ -166,6 +166,7 @@ class SahaayApiService {
               headers: const {
                 'Accept': 'application/json',
                 'Accept-Encoding': 'gzip',
+                'Cache-Control': 'no-cache',
               },
             )
             .timeout(effectiveTimeout);
@@ -240,8 +241,15 @@ class SahaayApiService {
           .timeout(timeout ?? AppConfig.telemetryTimeout);
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        String errMsg = 'Service returned status ${response.statusCode}.';
+        try {
+          final parsedErr = jsonDecode(response.body);
+          if (parsedErr is Map<String, dynamic> && parsedErr['detail'] != null) {
+            errMsg = parsedErr['detail'].toString();
+          }
+        } catch (_) {}
         throw SahaayApiException(
-          'Service returned status ${response.statusCode}.',
+          errMsg,
           statusCode: response.statusCode,
         );
       }
@@ -289,12 +297,16 @@ class SahaayApiService {
   Future<DashboardBundle?> fetchDashboardBundle(
     String taluka, {
     int alertsLimit = 20,
+    bool refresh = false,
   }) async {
     final encoded = Uri.encodeComponent(taluka);
     try {
       final data = await _getJson(
         '/dashboard/$encoded',
-        queryParameters: {'alerts_limit': alertsLimit.toString()},
+        queryParameters: {
+          'alerts_limit': alertsLimit.toString(),
+          if (refresh) 'refresh': 'true',
+        },
         retries: 0,
       );
       if (data is! Map<String, dynamic>) return null;
@@ -307,11 +319,7 @@ class SahaayApiService {
       TalukaWeather? weather;
       final weatherRaw = data['weather'];
       if (weatherRaw is Map<String, dynamic>) {
-        weather = TalukaWeather.fromJson(
-          weatherRaw,
-          fetchedAt: now,
-          isCached: false,
-        );
+        weather = TalukaWeather.fromJson(weatherRaw);
       }
 
       RiverTelemetry? river;
@@ -366,10 +374,13 @@ class SahaayApiService {
   /// Fetches live Open-Meteo weather payload for [taluka] from `GET /weather/{taluka}`,
   /// falling back directly to Open-Meteo if the SAHAAY proxy receives upstream
   /// 502/503/504 throttling or times out during cold starts.
-  Future<TalukaWeather> fetchWeather(String taluka) async {
+  Future<TalukaWeather> fetchWeather(String taluka, {bool refresh = false}) async {
     final encoded = Uri.encodeComponent(taluka);
     try {
-      final data = await _getJson('/weather/$encoded');
+      final data = await _getJson(
+        '/weather/$encoded',
+        queryParameters: refresh ? {'refresh': 'true'} : null,
+      );
       if (data is! Map<String, dynamic>) {
         throw const SahaayApiException('Unexpected weather response format.');
       }
@@ -567,12 +578,16 @@ class SahaayApiService {
     String taluka, {
     double? lat,
     double? lon,
+    bool refresh = false,
   }) async {
     final encoded = Uri.encodeComponent(taluka);
     final query = <String, String>{};
     if (lat != null && lon != null) {
       query['lat'] = lat.toString();
       query['lon'] = lon.toString();
+    }
+    if (refresh) {
+      query['refresh'] = 'true';
     }
     final data = await _getJson(
       '/river-telemetry/$encoded',
@@ -585,8 +600,11 @@ class SahaayApiService {
   }
 
   /// Fetches district-wide weather & ML flood risk across all 9 talukas via `GET /all-talukas`.
-  Future<Map<String, TalukaOverview>> fetchAllTalukas() async {
-    final data = await _getJson('/all-talukas');
+  Future<Map<String, TalukaOverview>> fetchAllTalukas({bool refresh = false}) async {
+    final data = await _getJson(
+      '/all-talukas',
+      queryParameters: refresh ? {'refresh': 'true'} : null,
+    );
     if (data is! Map<String, dynamic>) {
       throw const SahaayApiException('Unexpected district overview format.');
     }
@@ -755,6 +773,28 @@ class SahaayApiService {
                 .toString(),
       );
     }).toList();
+  }
+
+  /// Submits a citizen incident directly through backend classification & publishing workflow (`POST /incidents/report`).
+  Future<Map<String, dynamic>> submitIncidentReport(
+    Map<String, dynamic> payload, {
+    String? bearerToken,
+    String? clientRequestId,
+  }) async {
+    final headers = <String, String>{};
+    if (bearerToken != null && bearerToken.trim().isNotEmpty) {
+      headers['Authorization'] = 'Bearer ${bearerToken.trim()}';
+    }
+    if (clientRequestId != null && clientRequestId.trim().isNotEmpty) {
+      headers['X-Idempotency-Key'] = clientRequestId.trim();
+    }
+    final data = await _postJson(
+      '/incidents/report',
+      payload,
+      extraHeaders: headers.isEmpty ? null : headers,
+    );
+    if (data is Map<String, dynamic>) return data;
+    throw const SahaayApiException('Unexpected incident report response.');
   }
 
   /// Evaluates backend-configurable risk classification rules.

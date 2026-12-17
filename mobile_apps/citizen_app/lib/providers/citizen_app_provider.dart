@@ -754,7 +754,10 @@ class CitizenAppProvider extends ChangeNotifier {
       notifyListeners();
 
       try {
-        final bundle = await _apiService.fetchDashboardBundle(taluka);
+        final bundle = await _apiService.fetchDashboardBundle(
+          taluka,
+          refresh: force,
+        );
         if (bundle == null) {
           // Legacy backend or mock without `/dashboard/{taluka}`: fall back cleanly.
           await Future.wait([
@@ -899,7 +902,7 @@ class CitizenAppProvider extends ChangeNotifier {
       notifyListeners();
 
       try {
-        final fresh = await _apiService.fetchWeather(taluka);
+        final fresh = await _apiService.fetchWeather(taluka, refresh: force);
         _weather = fresh;
         _weatherState = DataLoadState.loaded;
         _weatherError = null;
@@ -912,7 +915,12 @@ class CitizenAppProvider extends ChangeNotifier {
         _weatherError = err.toString();
         if (_weather != null &&
             _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
-          _weather = _weather!.copyWith(isCached: true);
+          _weather = _weather!.copyWith(
+            isCached: true,
+            isStale: true,
+            weatherStatus: 'stale',
+            staleReason: err.toString(),
+          );
           _weatherState = DataLoadState.loaded;
         } else {
           _weatherState = DataLoadState.error;
@@ -1447,50 +1455,94 @@ class CitizenAppProvider extends ChangeNotifier {
 
     if (!_connectivity.isOffline) {
       try {
-        // Consult backend rules engine first (non-blocking if offline/cold-starting;
-        // Supabase trigger also evaluates rules on insert).
-        await _apiService.classifyIncident(
-          category: category,
-          severity: severity,
-          title: title,
-          description: description,
-          threatToSafety: threatToSafety,
-          immediatePublicAwareness: immediatePublicAwareness,
-        );
+        IncidentReport created;
+        if (repo is SupabaseIncidentRepository) {
+          var photoPath = '';
+          var photoUrl = '';
+          String? bearerToken;
+          try {
+            final uploadRes = await repo.uploadEvidenceForBackend(
+              userId: userId,
+              evidencePhoto: evidencePhoto,
+              clientRequestId: requestId,
+            );
+            photoPath = uploadRes.photoPath;
+            photoUrl = uploadRes.photoUrl;
+            bearerToken = uploadRes.accessToken;
+          } catch (_) {
+            // Continue with backend incident report submission if storage upload fails transiently
+          }
 
-        final created = repo is RiskWorkflowIncidentRepository
-            ? await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
-                userId: userId,
-                submittedBy: submittedBy,
-                category: category,
-                title: title,
-                description: description,
-                severity: severity,
-                taluka: taluka,
-                location: location,
-                supportingInfo: supportingInfo,
-                evidencePhoto: evidencePhoto,
-                clientRequestId: requestId,
-                threatToSafety: threatToSafety,
-                immediatePublicAwareness: immediatePublicAwareness,
-              )
-            : await repo.submitIncident(
-                userId: userId,
-                submittedBy: submittedBy,
-                category: category,
-                title: title,
-                description: description,
-                severity: severity,
-                taluka: taluka,
-                location: location,
-                supportingInfo: supportingInfo,
-                evidencePhoto: evidencePhoto,
-                clientRequestId: requestId,
-              );
+          final apiRes = await _apiService.submitIncidentReport(
+            {
+              'user_id': userId,
+              'submitted_by': submittedBy,
+              'category': category,
+              'title': title.trim(),
+              'description': description.trim(),
+              'severity': severity,
+              'taluka': taluka,
+              'talukaId': taluka.toLowerCase(),
+              'location': location.trim(),
+              'supporting_info': supportingInfo.trim(),
+              'lat': evidencePhoto.latitude,
+              'long': evidencePhoto.longitude,
+              'location_accuracy_meters': evidencePhoto.accuracyMeters,
+              'is_geo_verified': evidencePhoto.isGeoVerified,
+              'photo_path': photoPath,
+              'photo_url': photoUrl,
+              'photo_captured_at': evidencePhoto.capturedAtUtc.toUtc().toIso8601String(),
+              'client_request_id': requestId,
+            },
+            bearerToken: bearerToken,
+            clientRequestId: requestId,
+          );
+          if (apiRes['duplicate_prevented'] == true) {
+            throw StateError(
+              (apiRes['message'] ?? 'Duplicate report already submitted recently.').toString(),
+            );
+          }
+          final rawInc = apiRes['incident'];
+          if (rawInc is! Map<String, dynamic>) {
+            throw const SahaayApiException('Invalid incident response returned by server.');
+          }
+          created = IncidentReport.fromSupabase(rawInc, photoSignedUrl: photoUrl);
+        } else if (repo is RiskWorkflowIncidentRepository) {
+          created = await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
+            userId: userId,
+            submittedBy: submittedBy,
+            category: category,
+            title: title,
+            description: description,
+            severity: severity,
+            taluka: taluka,
+            location: location,
+            supportingInfo: supportingInfo,
+            evidencePhoto: evidencePhoto,
+            clientRequestId: requestId,
+            threatToSafety: threatToSafety,
+            immediatePublicAwareness: immediatePublicAwareness,
+          );
+        } else {
+          created = await repo.submitIncident(
+            userId: userId,
+            submittedBy: submittedBy,
+            category: category,
+            title: title,
+            description: description,
+            severity: severity,
+            taluka: taluka,
+            location: location,
+            supportingInfo: supportingInfo,
+            evidencePhoto: evidencePhoto,
+            clientRequestId: requestId,
+          );
+        }
 
         _incidents = [created, ..._incidents];
         if (created.isPublicMapVisible) {
           _mergePublicIncidentsFromList([created]);
+          unawaited(loadPublicMapIncidents(force: true));
         }
         _incidentsState = DataLoadState.loaded;
         _incidentsSyncedAt = DateTime.now();
@@ -2070,41 +2122,89 @@ class CitizenAppProvider extends ChangeNotifier {
         accuracyMeters: (p['accuracyMeters'] as num?)?.toDouble(),
       );
 
-      final created = repo is RiskWorkflowIncidentRepository
-          ? await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
-              userId: op.userId,
-              submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
-              category: (p['category'] ?? 'Waterlogging').toString(),
-              title: (p['title'] ?? '').toString(),
-              description: (p['description'] ?? '').toString(),
-              severity: (p['severity'] ?? 'Moderate').toString(),
-              taluka: (p['taluka'] ?? 'Chiplun').toString(),
-              location: (p['location'] ?? '').toString(),
-              supportingInfo: (p['supportingInfo'] ?? '').toString(),
-              evidencePhoto: evidence,
-              clientRequestId: op.requestId,
-              threatToSafety: p['threatToSafety'] == true,
-              immediatePublicAwareness: p['immediatePublicAwareness'] == true,
-            )
-          : await repo.submitIncident(
-              userId: op.userId,
-              submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
-              category: (p['category'] ?? 'Waterlogging').toString(),
-              title: (p['title'] ?? '').toString(),
-              description: (p['description'] ?? '').toString(),
-              severity: (p['severity'] ?? 'Moderate').toString(),
-              taluka: (p['taluka'] ?? 'Chiplun').toString(),
-              location: (p['location'] ?? '').toString(),
-              supportingInfo: (p['supportingInfo'] ?? '').toString(),
-              evidencePhoto: evidence,
-              clientRequestId: op.requestId,
-            );
+      IncidentReport created;
+      if (repo is SupabaseIncidentRepository) {
+        var photoPath = '';
+        var photoUrl = '';
+        String? bearerToken;
+        try {
+          final uploadRes = await repo.uploadEvidenceForBackend(
+            userId: op.userId,
+            evidencePhoto: evidence,
+            clientRequestId: op.requestId,
+          );
+          photoPath = uploadRes.photoPath;
+          photoUrl = uploadRes.photoUrl;
+          bearerToken = uploadRes.accessToken;
+        } catch (_) {}
+
+        final apiRes = await _apiService.submitIncidentReport(
+          {
+            'user_id': op.userId,
+            'submitted_by': (p['submittedBy'] ?? 'Citizen').toString(),
+            'category': (p['category'] ?? 'Waterlogging').toString(),
+            'title': (p['title'] ?? '').toString(),
+            'description': (p['description'] ?? '').toString(),
+            'severity': (p['severity'] ?? 'Moderate').toString(),
+            'taluka': (p['taluka'] ?? 'Chiplun').toString(),
+            'talukaId': (p['taluka'] ?? 'Chiplun').toString().toLowerCase(),
+            'location': (p['location'] ?? '').toString(),
+            'supporting_info': (p['supportingInfo'] ?? '').toString(),
+            'lat': evidence.latitude,
+            'long': evidence.longitude,
+            'location_accuracy_meters': evidence.accuracyMeters,
+            'is_geo_verified': evidence.isGeoVerified,
+            'photo_path': photoPath,
+            'photo_url': photoUrl,
+            'photo_captured_at': evidence.capturedAtUtc.toUtc().toIso8601String(),
+            'client_request_id': op.requestId,
+          },
+          bearerToken: bearerToken,
+          clientRequestId: op.requestId,
+        );
+        final rawInc = apiRes['incident'];
+        if (rawInc is! Map<String, dynamic>) {
+          throw const SahaayApiException('Invalid queued incident server response.');
+        }
+        created = IncidentReport.fromSupabase(rawInc, photoSignedUrl: photoUrl);
+      } else if (repo is RiskWorkflowIncidentRepository) {
+        created = await (repo as RiskWorkflowIncidentRepository).submitIncidentWithRisk(
+          userId: op.userId,
+          submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
+          category: (p['category'] ?? 'Waterlogging').toString(),
+          title: (p['title'] ?? '').toString(),
+          description: (p['description'] ?? '').toString(),
+          severity: (p['severity'] ?? 'Moderate').toString(),
+          taluka: (p['taluka'] ?? 'Chiplun').toString(),
+          location: (p['location'] ?? '').toString(),
+          supportingInfo: (p['supportingInfo'] ?? '').toString(),
+          evidencePhoto: evidence,
+          clientRequestId: op.requestId,
+          threatToSafety: p['threatToSafety'] == true,
+          immediatePublicAwareness: p['immediatePublicAwareness'] == true,
+        );
+      } else {
+        created = await repo.submitIncident(
+          userId: op.userId,
+          submittedBy: (p['submittedBy'] ?? 'Citizen').toString(),
+          category: (p['category'] ?? 'Waterlogging').toString(),
+          title: (p['title'] ?? '').toString(),
+          description: (p['description'] ?? '').toString(),
+          severity: (p['severity'] ?? 'Moderate').toString(),
+          taluka: (p['taluka'] ?? 'Chiplun').toString(),
+          location: (p['location'] ?? '').toString(),
+          supportingInfo: (p['supportingInfo'] ?? '').toString(),
+          evidencePhoto: evidence,
+          clientRequestId: op.requestId,
+        );
+      }
 
       if (!_incidents.any((i) => i.id == created.id)) {
         _incidents = [created, ..._incidents];
       }
       if (created.isPublicMapVisible) {
         _mergePublicIncidentsFromList([created]);
+        unawaited(loadPublicMapIncidents(force: true));
       }
       _incidentsState = DataLoadState.loaded;
       _incidentsSyncedAt = DateTime.now();
