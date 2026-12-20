@@ -30,10 +30,21 @@ class LocationFetchResult {
   final double? accuracyMeters;
   final String? errorMessage;
 
-  bool get hasCoordinates =>
-      status == LocationStateStatus.granted &&
-      latitude != null &&
-      longitude != null;
+  bool get hasCoordinates {
+    if (status != LocationStateStatus.granted) return false;
+    final lat = latitude;
+    final lng = longitude;
+    if (lat == null || lng == null) return false;
+    if (lat.isNaN || lng.isNaN || !lat.isFinite || !lng.isFinite) return false;
+    if (lat == 0.0 && lng == 0.0) return false;
+    return lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0;
+  }
+
+  /// True when GPS lock is coarser than 150 m (e.g. cell tower fallback).
+  bool get isLowAccuracy =>
+      accuracyMeters != null &&
+      accuracyMeters!.isFinite &&
+      accuracyMeters! > 150.0;
 }
 
 /// Abstraction over device GPS & permission checks for clean testing.
@@ -70,12 +81,13 @@ class GeolocatorLocationService implements LocationService {
 
       final last = await Geolocator.getLastKnownPosition();
       if (last == null) return null;
-      return LocationFetchResult(
+      final candidate = LocationFetchResult(
         status: LocationStateStatus.granted,
         latitude: last.latitude,
         longitude: last.longitude,
         accuracyMeters: last.accuracy,
       );
+      return candidate.hasCoordinates ? candidate : null;
     } catch (_) {
       return null;
     }
@@ -145,12 +157,19 @@ class GeolocatorLocationService implements LocationService {
         );
       }
 
-      return LocationFetchResult(
+      final resolved = LocationFetchResult(
         status: LocationStateStatus.granted,
         latitude: position.latitude,
         longitude: position.longitude,
         accuracyMeters: position.accuracy,
       );
+      if (!resolved.hasCoordinates) {
+        return const LocationFetchResult(
+          status: LocationStateStatus.error,
+          errorMessage: 'Acquired invalid GPS coordinates. Please move to an open area and retry.',
+        );
+      }
+      return resolved;
     } catch (_) {
       return const LocationFetchResult(
         status: LocationStateStatus.error,
@@ -160,8 +179,20 @@ class GeolocatorLocationService implements LocationService {
   }
 
   @override
-  Future<bool> openAppSettings() => Geolocator.openAppSettings();
+  Future<bool> openAppSettings() async {
+    try {
+      return await Geolocator.openAppSettings();
+    } catch (_) {
+      return false;
+    }
+  }
 
   @override
-  Future<bool> openLocationSettings() => Geolocator.openLocationSettings();
+  Future<bool> openLocationSettings() async {
+    try {
+      return await Geolocator.openLocationSettings();
+    } catch (_) {
+      return false;
+    }
+  }
 }

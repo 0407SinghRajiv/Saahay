@@ -28,6 +28,7 @@ import 'features/incidents/screens/report_incident_screen.dart';
 import 'features/lost_found/data/repositories/lost_found_repository.dart';
 import 'features/lost_found/screens/lost_found_screen.dart';
 import 'features/map/screens/disaster_map_screen.dart';
+import 'features/notifications/data/notification_repository.dart';
 import 'features/profile/screens/user_profile_screen.dart';
 import 'features/safe_zones/data/safe_zone_repository.dart';
 import 'features/safe_zones/screens/nearby_safe_zones_screen.dart';
@@ -49,6 +50,7 @@ class SahaayCitizenApp extends StatelessWidget {
     this.safeZoneRepository,
     this.incidentRepository,
     this.lostFoundRepository,
+    this.notificationRepository,
     this.cameraService,
     this.clock,
     this.enableDashboardAutoInit = true,
@@ -65,6 +67,7 @@ class SahaayCitizenApp extends StatelessWidget {
   final SafeZoneRepository? safeZoneRepository;
   final IncidentRepository? incidentRepository;
   final LostFoundRepository? lostFoundRepository;
+  final CitizenNotificationRepository? notificationRepository;
   final CameraCaptureService? cameraService;
   final DateTime Function()? clock;
   final bool enableDashboardAutoInit;
@@ -107,6 +110,7 @@ class SahaayCitizenApp extends StatelessWidget {
             safeZoneRepository: safeZoneRepository,
             incidentRepository: incidentRepository,
             lostFoundRepository: lostFoundRepository,
+            notificationRepository: notificationRepository,
             cameraService: cameraService,
             enableAutoInit: enableDashboardAutoInit,
             initialLoggedIn: resolvedStatus == AuthStatus.authenticated ||
@@ -121,6 +125,7 @@ class SahaayCitizenApp extends StatelessWidget {
                   safeZoneRepository: safeZoneRepository,
                   incidentRepository: incidentRepository,
                   lostFoundRepository: lostFoundRepository,
+                  notificationRepository: notificationRepository,
                   cameraService: cameraService,
                   enableAutoInit: enableDashboardAutoInit,
                 );

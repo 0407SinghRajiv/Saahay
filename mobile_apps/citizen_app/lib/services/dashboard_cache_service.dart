@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/offline/offline_database_service.dart';
 import '../features/authentication/data/models/citizen_user_model.dart';
 import '../models/alert_model.dart';
+import '../models/citizen_notification_model.dart';
 import '../models/flood_risk_model.dart';
 import '../models/incident_report_model.dart';
 import '../models/lost_found_model.dart';
@@ -52,7 +53,9 @@ class DashboardCacheService {
   static const String _safeZonesKey = 'safe_zones_all';
   static const String _lostFoundKey = 'lost_found_all';
   static const String _mapOverviewKey = 'map_overview_all';
+  static const String _publicMapIncidentsKey = 'public_map_incidents_all';
   String _incidentsKey(String userId) => 'incidents_${userId.trim()}';
+  String _notificationsKey(String userId) => 'notifications_${userId.trim()}';
   String _profileKey(String userId) => 'profile_${userId.trim()}';
 
   Future<SharedPreferences?> _prefs() async {
@@ -391,6 +394,75 @@ class DashboardCacheService {
         }
       }
       return (overviews: out, syncedAt: record.syncedAt);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> savePublicMapIncidents(List<IncidentReport> items) async {
+    try {
+      await _db.putCache(
+        key: _publicMapIncidentsKey,
+        category: 'public_map_incidents',
+        payloadJson: jsonEncode(items.map((i) => i.toJson()).toList()),
+        ttl: const Duration(days: 7),
+      );
+    } catch (_) {}
+  }
+
+  Future<CachedCollection<IncidentReport>?> loadPublicMapIncidents() async {
+    try {
+      final record = await _db.getCache(
+        key: _publicMapIncidentsKey,
+        allowExpired: true,
+      );
+      if (record == null) return null;
+      final decoded = jsonDecode(record.payloadJson);
+      if (decoded is! List<dynamic>) return null;
+      final list = decoded
+          .whereType<Map<String, dynamic>>()
+          .map(IncidentReport.fromSupabase)
+          .toList();
+      return CachedCollection(items: list, syncedAt: record.syncedAt);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveCitizenNotifications(
+    String userId,
+    List<CitizenNotification> items,
+  ) async {
+    if (userId.trim().isEmpty) return;
+    try {
+      await _db.putCache(
+        key: _notificationsKey(userId),
+        userScope: userId.trim(),
+        category: 'citizen_notifications',
+        payloadJson: jsonEncode(items.map((n) => n.toJson()).toList()),
+        ttl: const Duration(days: 14),
+      );
+    } catch (_) {}
+  }
+
+  Future<CachedCollection<CitizenNotification>?> loadCitizenNotifications(
+    String userId,
+  ) async {
+    if (userId.trim().isEmpty) return null;
+    try {
+      final record = await _db.getCache(
+        key: _notificationsKey(userId),
+        userScope: userId.trim(),
+        allowExpired: true,
+      );
+      if (record == null) return null;
+      final decoded = jsonDecode(record.payloadJson);
+      if (decoded is! List<dynamic>) return null;
+      final list = decoded
+          .whereType<Map<String, dynamic>>()
+          .map((j) => CitizenNotification.fromJson(j, isCached: true))
+          .toList();
+      return CachedCollection(items: list, syncedAt: record.syncedAt);
     } catch (_) {
       return null;
     }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -10,8 +11,9 @@ enum NetworkStatus { online, offline, reconnecting }
 /// Tracks device & backend network connectivity without battery-draining polling.
 ///
 /// Combines Android `ConnectivityManager.NetworkCallback` events (via
-/// `EventChannel`) with passive outcomes from real API calls and an optional
-/// throttled `/health` reachability check.
+/// `EventChannel`) with passive outcomes from real API calls, an optional
+/// throttled `/health` reachability check, and a bounded exponential-backoff
+/// wake-up loop for sleeping free-tier backends (e.g. Render).
 class ConnectivityService extends ChangeNotifier {
   ConnectivityService({
     MethodChannel? methodChannel,
@@ -19,10 +21,14 @@ class ConnectivityService extends ChangeNotifier {
     this._reachabilityProbe,
     DateTime Function()? clock,
     bool initialOnline = true,
+    this.wakeUpBaseDelay = const Duration(seconds: 2),
+    this.wakeUpMaxDelay = const Duration(seconds: 30),
+    this.maxWakeUpAttempts = 6,
   })  : _methodChannel = methodChannel ?? const MethodChannel(_methodName),
         _eventChannel = eventChannel ?? const EventChannel(_eventName),
         _clock = clock ?? DateTime.now,
-        _status = initialOnline ? NetworkStatus.online : NetworkStatus.offline;
+        _status = initialOnline ? NetworkStatus.online : NetworkStatus.offline,
+        _deviceHasNetwork = initialOnline;
 
   static const String _methodName = 'com.sahaay.citizen/connectivity';
   static const String _eventName = 'com.sahaay.citizen/connectivity_events';
@@ -32,10 +38,17 @@ class ConnectivityService extends ChangeNotifier {
   final EventChannel _eventChannel;
   final Future<bool> Function()? _reachabilityProbe;
   final DateTime Function() _clock;
+  final Duration wakeUpBaseDelay;
+  final Duration wakeUpMaxDelay;
+  final int maxWakeUpAttempts;
 
   StreamSubscription<dynamic>? _subscription;
+  Timer? _wakeUpTimer;
+  int _wakeUpAttempts = 0;
+  bool _wakeUpInFlight = false;
+  bool _disposed = false;
   NetworkStatus _status;
-  bool _deviceHasNetwork = true;
+  bool _deviceHasNetwork;
   DateTime? _lastProbeAt;
   bool _started = false;
 
@@ -44,6 +57,8 @@ class ConnectivityService extends ChangeNotifier {
   bool get isOffline => _status == NetworkStatus.offline;
   bool get isReconnecting => _status == NetworkStatus.reconnecting;
   bool get deviceHasNetwork => _deviceHasNetwork;
+  bool get isBackendWakeUpActive => _wakeUpTimer != null || _wakeUpInFlight;
+  int get wakeUpAttempts => _wakeUpAttempts;
 
   final List<VoidCallback> _reconnectListeners = <VoidCallback>[];
 
@@ -89,6 +104,7 @@ class ConnectivityService extends ChangeNotifier {
     final prevStatus = _status;
     _deviceHasNetwork = hasNetwork;
     if (!hasNetwork) {
+      cancelWakeUpProbe();
       _status = NetworkStatus.offline;
       if (prevStatus != _status) notifyListeners();
       return;
@@ -99,6 +115,7 @@ class ConnectivityService extends ChangeNotifier {
       notifyListeners();
       unawaited(probeBackendReachability(force: true));
     } else if (prevStatus != NetworkStatus.online) {
+      cancelWakeUpProbe();
       _status = NetworkStatus.online;
       notifyListeners();
       _notifyReconnectListeners();
@@ -108,6 +125,7 @@ class ConnectivityService extends ChangeNotifier {
   /// Passive feedback from a real API or Supabase request succeeding.
   void reportNetworkSuccess() {
     final wasOfflineOrReconnecting = _status != NetworkStatus.online;
+    cancelWakeUpProbe();
     _deviceHasNetwork = true;
     _status = NetworkStatus.online;
     if (wasOfflineOrReconnecting) {
@@ -122,6 +140,9 @@ class ConnectivityService extends ChangeNotifier {
     _status = _deviceHasNetwork
         ? NetworkStatus.reconnecting
         : NetworkStatus.offline;
+    if (_deviceHasNetwork) {
+      _scheduleWakeUpRetry();
+    }
     notifyListeners();
   }
 
@@ -130,17 +151,85 @@ class ConnectivityService extends ChangeNotifier {
     final prev = _status;
     _deviceHasNetwork = online;
     _status = online ? NetworkStatus.online : NetworkStatus.offline;
+    if (!online) {
+      cancelWakeUpProbe();
+    }
     if (prev != _status) {
       notifyListeners();
       if (online && prev != NetworkStatus.online) {
+        cancelWakeUpProbe();
         _notifyReconnectListeners();
       }
     }
   }
 
+  /// Cancels any pending Render wake-up retry timer.
+  void cancelWakeUpProbe() {
+    _wakeUpTimer?.cancel();
+    _wakeUpTimer = null;
+    _wakeUpAttempts = 0;
+  }
+
+  /// Computes bounded exponential backoff for waking a sleeping backend.
+  Duration computeWakeUpDelay(int attempt) {
+    final expFactor = 1 << attempt.clamp(0, 6);
+    final rawMs = wakeUpBaseDelay.inMilliseconds * expFactor;
+    final cappedMs = min(wakeUpMaxDelay.inMilliseconds, rawMs);
+    return Duration(milliseconds: cappedMs);
+  }
+
+  /// Fires an asynchronous non-blocking health probe to wake a sleeping backend
+  /// (e.g. Render free tier). If unreachable while the device has network,
+  /// schedules bounded exponential-backoff retries until the backend comes online.
+  Future<void> startBackgroundWakeUpProbe({bool force = false}) async {
+    if (_disposed || !_deviceHasNetwork || _reachabilityProbe == null) return;
+    if (_wakeUpInFlight) return;
+    if (!force && _wakeUpTimer != null) return;
+
+    _wakeUpTimer?.cancel();
+    _wakeUpTimer = null;
+    _wakeUpInFlight = true;
+    try {
+      final reachable = await _reachabilityProbe();
+      if (_disposed) return;
+      if (reachable) {
+        reportNetworkSuccess();
+      } else if (_deviceHasNetwork) {
+        _status = NetworkStatus.reconnecting;
+        notifyListeners();
+        _scheduleWakeUpRetry();
+      }
+    } catch (_) {
+      if (!_disposed && _deviceHasNetwork) {
+        _status = NetworkStatus.reconnecting;
+        notifyListeners();
+        _scheduleWakeUpRetry();
+      }
+    } finally {
+      _wakeUpInFlight = false;
+    }
+  }
+
+  void _scheduleWakeUpRetry() {
+    if (_disposed || !_deviceHasNetwork || _reachabilityProbe == null) return;
+    if (_wakeUpTimer != null) return;
+    if (_wakeUpAttempts >= maxWakeUpAttempts) return;
+
+    final delay = computeWakeUpDelay(_wakeUpAttempts);
+    _wakeUpAttempts += 1;
+    _wakeUpTimer = Timer(delay, () {
+      _wakeUpTimer = null;
+      if (_disposed || !_deviceHasNetwork || _status == NetworkStatus.online) {
+        return;
+      }
+      unawaited(startBackgroundWakeUpProbe(force: true));
+    });
+  }
+
   /// Runs a lightweight `/health` probe with cooldown to avoid battery drain.
   Future<bool> probeBackendReachability({bool force = false}) async {
     if (!_deviceHasNetwork) {
+      cancelWakeUpProbe();
       if (_status != NetworkStatus.offline) {
         _status = NetworkStatus.offline;
         notifyListeners();
@@ -179,6 +268,9 @@ class ConnectivityService extends ChangeNotifier {
       _status = _deviceHasNetwork
           ? NetworkStatus.reconnecting
           : NetworkStatus.offline;
+      if (_deviceHasNetwork) {
+        _scheduleWakeUpRetry();
+      }
       notifyListeners();
     }
     return reachable;
@@ -192,6 +284,8 @@ class ConnectivityService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    cancelWakeUpProbe();
     _subscription?.cancel();
     _reconnectListeners.clear();
     super.dispose();

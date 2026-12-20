@@ -1,5 +1,9 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/camera/camera_capture_service.dart';
 import '../../../core/constants/app_constants.dart';
@@ -10,6 +14,7 @@ import '../../../core/utils/responsive_utils.dart';
 import '../../../features/incidents/data/repositories/incident_repository.dart';
 import '../../../models/incident_report_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../services/sahaay_api_service.dart';
 import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
@@ -55,7 +60,47 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
           provider.enableAutoInit) {
         provider.loadIncidents();
       }
+      _recoverLostCameraPhoto();
     });
+  }
+
+  Future<void> _recoverLostCameraPhoto() async {
+    try {
+      final camera = context.read<CitizenAppProvider>().cameraService;
+      final recovered = await camera.recoverLostIncidentPhoto();
+      if (!mounted || recovered == null || _capturedPhoto != null) return;
+      setState(() {
+        _capturedPhoto = recovered;
+        if (!recovered.isGeoVerified) {
+          _formError = recovered.locationWarning ??
+              'Photo recovered, but GPS location was unavailable. Tap Retry GPS.';
+        }
+      });
+    } catch (err) {
+      debugPrint('[ReportIncident] Lost camera recovery note: $err');
+    }
+  }
+
+  String _formatIncidentError(Object err) {
+    if (err is StateError) return err.message.toString();
+    if (err is CameraCaptureException) return err.message;
+    if (err is SahaayApiException) return err.message;
+    if (err is AuthException) {
+      return 'Session expired. Please sign in again before submitting.';
+    }
+    if (err is StorageException) {
+      return 'Photo upload failed: ${err.message}. Please retry.';
+    }
+    if (err is PostgrestException) {
+      return 'Unable to save incident report right now (${err.code ?? 'DB'}). Please retry.';
+    }
+    if (err is TimeoutException) {
+      return 'Request timed out. Check your internet connection and retry.';
+    }
+    if (err is SocketException) {
+      return 'No internet connection. Your report can be saved offline when you retry.';
+    }
+    return 'Failed to submit incident. Please verify fields and retry.';
   }
 
   @override
@@ -89,6 +134,8 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         if (!photo.isGeoVerified) {
           _formError = photo.locationWarning ??
               'Location permission denied or GPS unavailable. Photo cannot be marked geo-verified.';
+        } else if (photo.locationWarning != null) {
+          _formError = photo.locationWarning;
         }
       });
     } on CameraCaptureException catch (err) {
@@ -204,13 +251,27 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
               ? 'Published to Citizen Map immediately (${created.displayReference}) as Unverified Community Report. Authorities alerted!'
               : 'Submitted (${created.displayReference}) for Authority review before public map display.');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(statusSnack)),
+        SnackBar(
+          content: Text(statusSnack),
+          action: (!queuedOffline && created.isPublicMapVisible)
+              ? SnackBarAction(
+                  label: 'View Map',
+                  onPressed: () {
+                    provider.focusIncidentOnMap(created.id, switchToMapTab: true);
+                    if (!widget.embedded && mounted && Navigator.of(context).canPop()) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                )
+              : null,
+        ),
       );
     } catch (err) {
+      debugPrint('[ReportIncident] Submit error: $err');
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _formError = 'Failed to submit incident: $err';
+        _formError = _formatIncidentError(err);
       });
     }
   }
@@ -536,8 +597,10 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                             ),
                             const SizedBox(height: 18),
                             FilledButton.icon(
-                              onPressed: _submitting ? null : _submitIncident,
-                              icon: _submitting
+                              onPressed: (_submitting || provider.isSubmittingIncident)
+                                  ? null
+                                  : _submitIncident,
+                              icon: (_submitting || provider.isSubmittingIncident)
                                   ? const SizedBox(
                                       width: 18,
                                       height: 18,

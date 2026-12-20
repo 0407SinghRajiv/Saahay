@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
@@ -149,6 +150,13 @@ class SahaayApiService {
     return parsed.replace(queryParameters: queryParameters);
   }
 
+  Future<void> _delayWithBackoff(int attempt) {
+    final baseMs = retryBaseDelay.inMilliseconds * (1 << attempt.clamp(0, 5));
+    final cappedMs = min(15000, baseMs);
+    final jitterMs = Random().nextInt(min(250, max(1, cappedMs ~/ 4)));
+    return Future<void>.delayed(Duration(milliseconds: cappedMs + jitterMs));
+  }
+
   Future<dynamic> _getJson(
     String path, {
     Map<String, String>? queryParameters,
@@ -180,7 +188,7 @@ class SahaayApiService {
             response.statusCode == 503 ||
             response.statusCode == 504;
         if (isTransientStatus && attempt < effectiveRetries) {
-          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          await _delayWithBackoff(attempt);
           continue;
         }
         throw SahaayApiException(
@@ -189,7 +197,7 @@ class SahaayApiService {
         );
       } on TimeoutException {
         if (attempt < effectiveRetries) {
-          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          await _delayWithBackoff(attempt);
           continue;
         }
         throw const SahaayApiException(
@@ -198,7 +206,7 @@ class SahaayApiService {
         );
       } on SocketException {
         if (attempt < effectiveRetries) {
-          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          await _delayWithBackoff(attempt);
           continue;
         }
         throw const SahaayApiException(
@@ -207,7 +215,7 @@ class SahaayApiService {
         );
       } on http.ClientException {
         if (attempt < effectiveRetries) {
-          await Future<void>.delayed(retryBaseDelay * (1 << attempt));
+          await _delayWithBackoff(attempt);
           continue;
         }
         throw const SahaayApiException(
@@ -276,11 +284,11 @@ class SahaayApiService {
 
   /// Lightweight health check (`GET /health`) used to detect backend reachability
   /// or wake up Render without triggering heavy Open-Meteo queries.
-  Future<bool> checkHealth() async {
+  Future<bool> checkHealth({Duration timeout = const Duration(seconds: 8)}) async {
     try {
       final data = await _getJson(
         '/health',
-        timeout: const Duration(seconds: 8),
+        timeout: timeout,
         retries: 0,
       );
       return data is Map<String, dynamic> && data['status'] == 'online';
@@ -821,17 +829,22 @@ class SahaayApiService {
   }
 
   /// Checks for recent nearby duplicate reports in the backend store.
+  /// Uses a short 5-second timeout so a sleeping Render backend never stalls submission.
   Future<List<IncidentReport>> checkDuplicateIncidents({
     required String category,
     required double lat,
     required double long,
   }) async {
     try {
-      final data = await _postJson('/incidents/check-duplicates', {
-        'category': category,
-        'lat': lat,
-        'long': long,
-      });
+      final data = await _postJson(
+        '/incidents/check-duplicates',
+        {
+          'category': category,
+          'lat': lat,
+          'long': long,
+        },
+        timeout: const Duration(seconds: 5),
+      );
       if (data is Map<String, dynamic> && data['duplicates'] is List) {
         return (data['duplicates'] as List)
             .whereType<Map<String, dynamic>>()

@@ -58,6 +58,14 @@ from services.supabase_incident_store import (
     fetch_public_incidents_from_supabase,
     persist_incident_to_supabase,
 )
+from services.notification_service import (
+    create_community_notifications_for_incident,
+    dispatch_fcm_notifications,
+    get_citizen_notifications,
+    mark_citizen_notification_read,
+    register_device_token,
+    resolve_taluka_from_coordinates,
+)
 
 _SERVER_STARTED_AT = time.time()
 _CACHE_WARMUP_DONE = False
@@ -2742,7 +2750,7 @@ async def report_incident_workflow(
         )
 
     t_info = find_taluka(req.talukaId or req.taluka)
-    taluka_name = t_info["name"] if t_info else (req.taluka or "Chiplun")
+    fallback_taluka = t_info["name"] if t_info else (req.taluka or "Chiplun")
 
     classification = classify_incident(
         category=clean_category,
@@ -2770,6 +2778,16 @@ async def report_incident_workflow(
     else:
         resolved_lat = t_info["lat"] if t_info else None
         resolved_lng = t_info["long"] if t_info else None
+
+    # Determine affected taluka from incident GPS coordinates, not blindly from reporter profile
+    taluka_resolution = resolve_taluka_from_coordinates(
+        lat=resolved_lat,
+        lon=resolved_lng,
+        talukas=TALUKAS,
+        fallback_taluka=fallback_taluka,
+    )
+    taluka_name = taluka_resolution["taluka"] or fallback_taluka
+    t_info = find_taluka(taluka_name) or t_info
 
     result = create_incident_record(
         {
@@ -2811,10 +2829,18 @@ async def report_incident_workflow(
         result["incident"],
         user_bearer_token=authorization,
     )
+    community_notifs = create_community_notifications_for_incident(
+        incident=result["incident"],
+        affected_taluka=taluka_name,
+    )
+    fcm_status = await dispatch_fcm_notifications(http_client, community_notifs)
     payload = {
         "success": True,
         "deduplicated": False,
         **result,
+        "resolved_taluka": taluka_resolution,
+        "community_notifications_created": len(community_notifs),
+        "fcm_dispatch": fcm_status,
         "supabase_sync": supabase_sync,
     }
     _store_idempotency("incident_report", dedup_key, payload)
@@ -2946,7 +2972,16 @@ def verify_incident_workflow_endpoint(incident_id: str, req: IncidentVerifyActio
     if updated is None:
         raise HTTPException(status_code=404, detail="Incident record not found")
 
-    return {"success": True, "incident": updated, "escalated_alert_id": escalated_alert_id}
+    verified_notifs = create_community_notifications_for_incident(
+        incident=updated,
+        affected_taluka=str(updated.get("taluka") or ""),
+    )
+    return {
+        "success": True,
+        "incident": updated,
+        "escalated_alert_id": escalated_alert_id,
+        "community_notifications_created": len(verified_notifs),
+    }
 
 @app.post("/incidents/{incident_id}/confirm")
 def confirm_incident_endpoint(incident_id: str, req: IncidentConfirmRequest):
@@ -2974,6 +3009,61 @@ def trigger_stale_sweep():
     """Flags un-revalidated stale community/verified reports for authority revalidation."""
     newly_flagged = sweep_stale_incidents()
     return {"success": True, "newly_flagged": newly_flagged}
+
+
+class DeviceTokenRequest(BaseModel):
+    user_id: str
+    fcm_token: str
+    platform: str = "android"
+    taluka: Optional[str] = None
+
+
+class NotificationReadRequest(BaseModel):
+    user_id: str
+
+
+@app.get("/notifications/citizen")
+def list_citizen_notifications(
+    response: Response,
+    user_id: Optional[str] = None,
+    taluka: Optional[str] = None,
+    unread_only: bool = False,
+):
+    """Returns taluka-scoped community incident notifications for the Citizen App."""
+    response.headers["Cache-Control"] = "no-store"
+    items = get_citizen_notifications(
+        user_id=user_id,
+        taluka=taluka,
+        unread_only=unread_only,
+    )
+    return {"notifications": items, "count": len(items)}
+
+
+@app.post("/notifications/{notification_id}/read")
+def mark_notification_read_endpoint(notification_id: str, req: NotificationReadRequest):
+    """Marks a citizen's own notification record as read."""
+    updated = mark_citizen_notification_read(
+        notification_id=notification_id,
+        user_id=req.user_id,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Notification not found for user")
+    return {"success": True, "notification": updated}
+
+
+@app.post("/notifications/device-token")
+def register_citizen_device_token(req: DeviceTokenRequest):
+    """Registers a citizen device FCM token for push notifications."""
+    try:
+        saved = register_device_token(
+            user_id=req.user_id,
+            fcm_token=req.fcm_token,
+            platform=req.platform,
+            taluka=req.taluka,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"success": True, "token_registered": True, "platform": saved["platform"]}
 
 # --- RIVER TELEMETRY & FLOOD EARLY WARNING (ECMWF GloFAS) ---
 @app.get("/river-telemetry/{taluka}")

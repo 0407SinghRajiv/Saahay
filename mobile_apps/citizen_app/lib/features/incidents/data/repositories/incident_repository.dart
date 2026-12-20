@@ -131,11 +131,18 @@ class SupabaseIncidentRepository
     required CapturedEvidencePhoto evidencePhoto,
     String? clientRequestId,
   }) async {
+    final trimmedUser = userId.trim();
+    if (trimmedUser.isEmpty) {
+      throw StateError('Please sign in again before uploading evidence.');
+    }
+    if (evidencePhoto.bytes.isEmpty) {
+      throw StateError('Captured photograph is empty. Please retake the photo.');
+    }
     final trimmedReqId = clientRequestId?.trim();
     final incidentId = (trimmedReqId != null && _uuidRegex.hasMatch(trimmedReqId))
         ? trimmedReqId
         : _generateUuidV4();
-    final storagePath = '$userId/$incidentId/incident_photo.jpg';
+    final storagePath = '$trimmedUser/$incidentId/incident_photo.jpg';
     await _client.storage
         .from(bucketName)
         .uploadBinary(
@@ -160,6 +167,20 @@ class SupabaseIncidentRepository
       photoUrl: signedUrl,
       accessToken: token,
     );
+  }
+
+  /// Removes an orphaned evidence photograph from Supabase Storage (best-effort).
+  Future<void> removeUploadedEvidence(String storagePath) async {
+    final clean = storagePath.trim();
+    if (clean.isEmpty) return;
+    try {
+      await _client.storage
+          .from(bucketName)
+          .remove([clean])
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {
+      // Best-effort cleanup; never hide original reporting error.
+    }
   }
 
   @override
@@ -240,15 +261,28 @@ class SupabaseIncidentRepository
     String? clientRequestId,
     bool threatToSafety = false,
     bool immediatePublicAwareness = false,
+    String? existingPhotoPath,
+    String? existingPhotoUrl,
   }) async {
     if (userId.trim().isEmpty) {
       throw StateError('Authentication required to submit an incident.');
     }
+    final lat = evidencePhoto.latitude;
+    final lng = evidencePhoto.longitude;
     if (!evidencePhoto.isGeoVerified ||
-        evidencePhoto.latitude == null ||
-        evidencePhoto.longitude == null) {
+        lat == null ||
+        lng == null ||
+        lat.isNaN ||
+        lng.isNaN ||
+        !lat.isFinite ||
+        !lng.isFinite ||
+        (lat == 0.0 && lng == 0.0) ||
+        lat < -90.0 ||
+        lat > 90.0 ||
+        lng < -180.0 ||
+        lng > 180.0) {
       throw StateError(
-        'Geo-verified camera photograph with GPS coordinates is required.',
+        'Valid geo-verified GPS coordinates are required before submitting.',
       );
     }
 
@@ -256,23 +290,28 @@ class SupabaseIncidentRepository
     final incidentId = (trimmedReqId != null && _uuidRegex.hasMatch(trimmedReqId))
         ? trimmedReqId
         : _generateUuidV4();
-    final storagePath = '$userId/$incidentId/incident_photo.jpg';
-    var uploaded = false;
+    final reusePath = existingPhotoPath?.trim() ?? '';
+    final storagePath = reusePath.isNotEmpty
+        ? reusePath
+        : '$userId/$incidentId/incident_photo.jpg';
+    var uploaded = reusePath.isNotEmpty;
 
     try {
-      await _client.storage
-          .from(bucketName)
-          .uploadBinary(
-            storagePath,
-            evidencePhoto.bytes,
-            fileOptions: FileOptions(
-              contentType: evidencePhoto.mimeType,
-              cacheControl: '3600',
-              upsert: true,
-            ),
-          )
-          .timeout(AppConfig.telemetryTimeout);
-      uploaded = true;
+      if (reusePath.isEmpty) {
+        await _client.storage
+            .from(bucketName)
+            .uploadBinary(
+              storagePath,
+              evidencePhoto.bytes,
+              fileOptions: FileOptions(
+                contentType: evidencePhoto.mimeType,
+                cacheControl: '3600',
+                upsert: true,
+              ),
+            )
+            .timeout(AppConfig.telemetryTimeout);
+        uploaded = true;
+      }
 
       final capturedIso = evidencePhoto.capturedAtUtc.toUtc().toIso8601String();
       // DB BEFORE INSERT trigger evaluates risk classification rules & sets authoritative status.
@@ -286,8 +325,8 @@ class SupabaseIncidentRepository
         'taluka': taluka,
         'location': location.trim(),
         'supporting_info': supportingInfo.trim(),
-        'latitude': evidencePhoto.latitude,
-        'longitude': evidencePhoto.longitude,
+        'latitude': lat,
+        'longitude': lng,
         'location_accuracy_meters': evidencePhoto.accuracyMeters,
         'is_geo_verified': evidencePhoto.isGeoVerified,
         'photo_path': storagePath,
@@ -317,7 +356,9 @@ class SupabaseIncidentRepository
               .maybeSingle()
               .timeout(AppConfig.requestTimeout);
           if (existing != null) {
-            final signedUrl = await _createSignedUrl(storagePath);
+            final signedUrl = (existingPhotoUrl?.isNotEmpty == true)
+                ? existingPhotoUrl!
+                : await _createSignedUrl(storagePath);
             return IncidentReport.fromSupabase(existing, photoSignedUrl: signedUrl);
           }
         }
@@ -331,8 +372,8 @@ class SupabaseIncidentRepository
               'incident_id': incidentId,
               'user_id': userId,
               'storage_path': storagePath,
-              'latitude': evidencePhoto.latitude,
-              'longitude': evidencePhoto.longitude,
+              'latitude': lat,
+              'longitude': lng,
               'location_accuracy_meters': evidencePhoto.accuracyMeters,
               'captured_at': capturedIso,
               'is_geo_verified': evidencePhoto.isGeoVerified,
@@ -342,13 +383,13 @@ class SupabaseIncidentRepository
         if (pgErr.code != '23505') rethrow;
       }
 
-      final signedUrl = await _createSignedUrl(storagePath);
+      final signedUrl = (existingPhotoUrl?.isNotEmpty == true)
+          ? existingPhotoUrl!
+          : await _createSignedUrl(storagePath);
       return IncidentReport.fromSupabase(inserted, photoSignedUrl: signedUrl);
     } catch (err) {
       if (uploaded) {
-        try {
-          await _client.storage.from(bucketName).remove([storagePath]);
-        } catch (_) {}
+        await removeUploadedEvidence(storagePath);
       }
       rethrow;
     }

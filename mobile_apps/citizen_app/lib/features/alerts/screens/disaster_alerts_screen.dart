@@ -5,8 +5,10 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../models/alert_model.dart';
+import '../../../models/citizen_notification_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../widgets/offline_sync_banner.dart';
+import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
 
 /// Disaster Alerts list for the SAHAAY Citizen App.
@@ -27,14 +29,32 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      context.read<CitizenAppProvider>().markAlertsAsRead();
+      final provider = context.read<CitizenAppProvider>();
+      provider.markAlertsAsRead();
+      if (provider.enableAutoInit) {
+        provider.loadNotifications();
+      }
     });
+  }
+
+  Future<void> _openIncidentNotification(
+    BuildContext context,
+    CitizenAppProvider provider,
+    CitizenNotification notification,
+  ) async {
+    await provider.markNotificationRead(notification.id);
+    provider.focusIncidentOnMap(notification.incidentId, switchToMapTab: true);
+    if (!context.mounted) return;
+    if (!widget.embedded && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
     final allAlerts = provider.alerts;
+    final communityNotifications = provider.notifications;
     final filteredAlerts = _selectedFilter == null
         ? allAlerts
         : allAlerts.where((a) => a.severity == _selectedFilter).toList();
@@ -46,10 +66,13 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
         actions: [
           IconButton(
             tooltip: 'Refresh alerts',
-            onPressed: () => provider.loadAlerts(
-              provider.selectedTaluka,
-              force: true,
-            ),
+            onPressed: () {
+              provider.loadAlerts(
+                provider.selectedTaluka,
+                force: true,
+              );
+              provider.loadNotifications(force: true);
+            },
             icon: const Icon(
               Icons.refresh_rounded,
               size: 20,
@@ -72,16 +95,36 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
                   failedCount: provider.failedSyncCount,
                   lastSyncAt: provider.alertsSyncedAt ?? provider.lastSyncAt,
                   isShowingCachedData: provider.isAlertsCached,
-                  onRetrySync: () => provider.loadAlerts(
-                    provider.selectedTaluka,
-                    force: true,
-                  ),
+                  onRetrySync: () {
+                    provider.loadAlerts(
+                      provider.selectedTaluka,
+                      force: true,
+                    );
+                    provider.loadNotifications(force: true);
+                  },
                 ),
                 SyncTimestampChip(
                   syncedAt: provider.alertsSyncedAt,
                   isCached: provider.isAlertsCached,
                   isSyncing: provider.alertsState == DataLoadState.loading,
                 ),
+                if (communityNotifications.isNotEmpty) ...[
+                  SectionHeader(
+                    title:
+                        'Local Incident Alerts (${provider.unreadNotificationCount} unread)',
+                    actionLabel: 'Refresh',
+                    onActionTap: () => provider.loadNotifications(force: true),
+                  ),
+                  const SizedBox(height: 8),
+                  ...communityNotifications.map(
+                    (notif) => _CommunityNotificationCard(
+                      notification: notif,
+                      onTap: () =>
+                          _openIncidentNotification(context, provider, notif),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
@@ -191,6 +234,123 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
                   )
                 else
                   ...filteredAlerts.map((alert) => _AlertCard(alert: alert)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CommunityNotificationCard extends StatelessWidget {
+  const _CommunityNotificationCard({
+    required this.notification,
+    required this.onTap,
+  });
+
+  final CitizenNotification notification;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isUnread = !notification.isRead;
+    final badgeColor = notification.isUnverifiedReport
+        ? AppColors.warningOrange
+        : AppColors.emergencyRed;
+    final badgeSoft = notification.isUnverifiedReport
+        ? AppColors.warningOrangeSoft
+        : AppColors.emergencyRedSoft;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Card(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppTheme.radiusCard),
+          side: BorderSide(
+            color: isUnread
+                ? badgeColor.withValues(alpha: 0.45)
+                : AppColors.border,
+            width: isUnread ? 1.4 : 1.0,
+          ),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppTheme.radiusCard),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    StatusBadge(
+                      label: notification.isUnverifiedReport
+                          ? 'Citizen Report • Unverified'
+                          : 'Verified Incident',
+                      color: badgeColor,
+                      backgroundColor: badgeSoft,
+                      showDot: isUnread,
+                    ),
+                    StatusBadge(
+                      label: notification.taluka,
+                      color: AppColors.primaryBlue,
+                      backgroundColor: AppColors.primaryBlueSoft,
+                    ),
+                    Text(
+                      notification.timeLabel,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: AppColors.textMuted,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  notification.title,
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: AppColors.primaryNavy,
+                        fontWeight: isUnread ? FontWeight.w700 : FontWeight.w600,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  notification.message,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: AppColors.textSecondary,
+                      ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.location_on_outlined,
+                      size: 14,
+                      color: AppColors.primaryBlue,
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        notification.hasCoordinates
+                            ? 'View exact marker (${notification.latitude!.toStringAsFixed(4)}, ${notification.longitude!.toStringAsFixed(4)})'
+                            : 'Open on Disaster Map',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: AppColors.primaryBlue,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      size: 16,
+                      color: AppColors.primaryBlue,
+                    ),
+                  ],
+                ),
               ],
             ),
           ),

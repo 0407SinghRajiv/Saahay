@@ -30,6 +30,7 @@ class DisasterMapScreen extends StatefulWidget {
 class _DisasterMapScreenState extends State<DisasterMapScreen> {
   final MapController _mapController = MapController();
   String _incidentFilter = 'all';
+  String? _lastHandledFocusId;
 
   @override
   void initState() {
@@ -45,6 +46,35 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
         provider.loadShelters();
       }
       provider.loadPublicMapIncidents();
+    });
+  }
+
+  void _checkPendingIncidentFocus(CitizenAppProvider provider) {
+    final targetId = provider.focusedIncidentId;
+    if (targetId == null || targetId == _lastHandledFocusId) return;
+    IncidentReport? match;
+    for (final inc in provider.publicMapIncidents) {
+      if (inc.id == targetId || inc.referenceId == targetId) {
+        match = inc;
+        break;
+      }
+    }
+    if (match == null) return;
+    final focused = match;
+    _lastHandledFocusId = targetId;
+    provider.clearFocusedIncident();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (focused.latitude != null && focused.longitude != null) {
+        try {
+          _mapController.move(
+            LatLng(focused.latitude!, focused.longitude!),
+            14.5,
+          );
+        } catch (_) {}
+      }
+      _showIncidentSheet(context, provider, focused);
+      _lastHandledFocusId = null;
     });
   }
 
@@ -258,6 +288,17 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                   '${current.taluka} • ${current.locationNote.isNotEmpty ? current.locationNote : "GPS Verified"} • ${current.reportedAtLabel}',
                   style: Theme.of(ctx).textTheme.bodySmall,
                 ),
+                if (current.latitude != null && current.longitude != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Exact Incident GPS: ${current.latitude!.toStringAsFixed(5)}°N, ${current.longitude!.toStringAsFixed(5)}°E'
+                    '${current.locationAccuracyMeters != null ? ' (±${current.locationAccuracyMeters!.round()} m)' : ''}',
+                    style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                          color: AppColors.primaryBlue,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                  ),
+                ],
                 if (current.description.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
@@ -366,6 +407,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<CitizenAppProvider>();
+    _checkPendingIncidentFocus(provider);
     final selected = GeoUtils.findTaluka(provider.selectedTaluka);
     final overviews = provider.talukaOverviews;
     final shelters = provider.safeZones;
@@ -674,7 +716,12 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                     onActionTap: () =>
                         provider.loadPublicMapIncidents(force: true),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
+                  SyncTimestampChip(
+                    syncedAt: provider.publicMapIncidentsSyncedAt,
+                    isCached: provider.isPublicMapIncidentsCached,
+                  ),
+                  const SizedBox(height: 4),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -718,8 +765,17 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                         padding: const EdgeInsets.only(bottom: 8),
                         child: Card(
                           child: ListTile(
-                            onTap: () =>
-                                _showIncidentSheet(context, provider, inc),
+                            onTap: () {
+                              if (inc.latitude != null && inc.longitude != null) {
+                                try {
+                                  _mapController.move(
+                                    LatLng(inc.latitude!, inc.longitude!),
+                                    14.0,
+                                  );
+                                } catch (_) {}
+                              }
+                              _showIncidentSheet(context, provider, inc);
+                            },
                             title: Text(
                               inc.title.isNotEmpty ? inc.title : inc.category,
                               maxLines: 1,

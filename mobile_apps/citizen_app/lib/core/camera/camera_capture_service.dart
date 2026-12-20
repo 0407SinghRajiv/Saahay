@@ -1,5 +1,4 @@
-import 'dart:typed_data';
-
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../services/location_service.dart';
@@ -47,6 +46,14 @@ abstract class CameraCaptureService {
 
   /// Picks or captures a photo for Lost & Found items (max 5 MB).
   Future<CapturedEvidencePhoto?> pickLostFoundPhoto({required bool fromCamera});
+
+  /// Recovers a captured incident photo if Android killed the activity while
+  /// the camera intent was open. Returns `null` when nothing is pending.
+  Future<CapturedEvidencePhoto?> recoverLostIncidentPhoto() async => null;
+
+  /// Re-attempts GPS lock for an already captured photo without losing it.
+  Future<CapturedEvidencePhoto> refreshGeoTag(CapturedEvidencePhoto photo) async =>
+      photo;
 }
 
 /// Production implementation powered by `image_picker` + [LocationService].
@@ -65,17 +72,95 @@ class ImagePickerCameraService implements CameraCaptureService {
   @override
   Future<CapturedEvidencePhoto?> captureIncidentPhoto() async {
     // Strictly use device camera for verified incident evidence (never gallery).
-    final XFile? file = await _picker.pickImage(
-      source: ImageSource.camera,
-      preferredCameraDevice: CameraDevice.rear,
-      imageQuality: 75,
-      maxWidth: 1600,
-      maxHeight: 1600,
-    );
+    XFile? file;
+    try {
+      file = await _picker.pickImage(
+        source: ImageSource.camera,
+        preferredCameraDevice: CameraDevice.rear,
+        imageQuality: 75,
+        maxWidth: 1600,
+        maxHeight: 1600,
+      );
+    } on PlatformException catch (err) {
+      final code = err.code.toLowerCase();
+      if (code.contains('camera_access_denied') || code.contains('permission')) {
+        throw const CameraCaptureException(
+          'Camera permission denied. Enable camera access in app settings and retry.',
+        );
+      }
+      if (code.contains('no_available_camera')) {
+        throw const CameraCaptureException(
+          'No camera is available on this device.',
+        );
+      }
+      throw CameraCaptureException(
+        err.message?.trim().isNotEmpty == true
+            ? err.message!.trim()
+            : 'Unable to open camera right now. Check camera permissions.',
+      );
+    } catch (_) {
+      throw const CameraCaptureException(
+        'Unable to open camera right now. Check camera permissions.',
+      );
+    }
 
     if (file == null) return null;
+    return _buildGeoTaggedEvidence(file);
+  }
 
-    final bytes = await file.readAsBytes();
+  @override
+  Future<CapturedEvidencePhoto?> recoverLostIncidentPhoto() async {
+    try {
+      final LostDataResponse response = await _picker.retrieveLostData();
+      if (response.isEmpty || response.file == null) return null;
+      return await _buildGeoTaggedEvidence(response.file!);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<CapturedEvidencePhoto> refreshGeoTag(
+    CapturedEvidencePhoto photo,
+  ) async {
+    final locationResult = await _locationService.resolveCurrentPosition(
+      requestPermissionIfNeeded: true,
+      highAccuracy: true,
+    );
+    final isGeoVerified = locationResult.hasCoordinates;
+    final warning = isGeoVerified
+        ? (locationResult.isLowAccuracy
+            ? 'GPS accuracy is low (±${locationResult.accuracyMeters!.round()} m). Move to an open area for better pin accuracy.'
+            : null)
+        : (locationResult.errorMessage ??
+            'GPS location is unavailable. Photo is not geo-verified.');
+
+    return CapturedEvidencePhoto(
+      bytes: photo.bytes,
+      fileName: photo.fileName,
+      mimeType: photo.mimeType,
+      capturedAtUtc: photo.capturedAtUtc,
+      isGeoVerified: isGeoVerified,
+      latitude: isGeoVerified ? locationResult.latitude : null,
+      longitude: isGeoVerified ? locationResult.longitude : null,
+      accuracyMeters: isGeoVerified ? locationResult.accuracyMeters : null,
+      locationWarning: warning,
+    );
+  }
+
+  Future<CapturedEvidencePhoto> _buildGeoTaggedEvidence(XFile file) async {
+    Uint8List bytes;
+    try {
+      bytes = await file.readAsBytes();
+    } catch (_) {
+      throw const CameraCaptureException(
+        'Unable to read the captured photograph. Please retake the photo.',
+      );
+    }
     if (bytes.isEmpty) {
       throw const CameraCaptureException('Captured photograph is empty.');
     }
@@ -94,7 +179,9 @@ class ImagePickerCameraService implements CameraCaptureService {
 
     final isGeoVerified = locationResult.hasCoordinates;
     final warning = isGeoVerified
-        ? null
+        ? (locationResult.isLowAccuracy
+            ? 'GPS accuracy is low (±${locationResult.accuracyMeters!.round()} m). Move to an open area for better pin accuracy.'
+            : null)
         : (locationResult.errorMessage ??
             'GPS location is unavailable. Photo is not geo-verified.');
 

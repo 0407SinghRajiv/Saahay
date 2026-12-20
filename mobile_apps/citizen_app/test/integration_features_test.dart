@@ -73,7 +73,7 @@ class _FakeSafeZoneRepository implements SafeZoneRepository {
   void Function() subscribeToUpdates(void Function() onChanged) => () {};
 }
 
-class _FakeCameraCaptureService implements CameraCaptureService {
+class _FakeCameraCaptureService extends CameraCaptureService {
   CapturedEvidencePhoto? nextIncidentPhoto;
   CapturedEvidencePhoto? nextLostFoundPhoto;
 
