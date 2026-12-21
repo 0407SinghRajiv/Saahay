@@ -405,6 +405,7 @@ INCIDENT_CONFIRMATIONS_STORE: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
 COMMUNITY_STALE_HOURS = int(os.getenv("INCIDENT_COMMUNITY_STALE_HOURS", "12"))
 VERIFIED_STALE_HOURS = int(os.getenv("INCIDENT_VERIFIED_STALE_HOURS", "24"))
+COMMUNITY_CONFIRM_THRESHOLD = max(1, int(os.getenv("COMMUNITY_CONFIRM_THRESHOLD", "3")))
 DUPLICATE_RADIUS_METERS = float(os.getenv("INCIDENT_DUPLICATE_RADIUS_M", "250"))
 DUPLICATE_WINDOW_MINUTES = int(os.getenv("INCIDENT_DUPLICATE_WINDOW_MIN", "120"))
 
@@ -781,8 +782,11 @@ def create_incident_record(payload: Dict[str, Any]) -> Dict[str, Any]:
         "official_warning": False,
         "escalated_alert_id": None,
         "confirm_count": 0,
+        "cannot_confirm_count": 0,
         "inaccurate_count": 0,
         "worsened_count": 0,
+        "community_verification_status": "community_unverified",
+        "community_confirm_threshold": COMMUNITY_CONFIRM_THRESHOLD,
         "duplicate_of_id": duplicates[0]["id"] if duplicates else None,
         "stale_flagged_at": None,
         "last_revalidated_at": None,
@@ -842,11 +846,13 @@ def apply_community_confirmation(
     user_id: str,
     vote_type: str,
     note: str = "",
+    threshold: int = COMMUNITY_CONFIRM_THRESHOLD,
 ) -> Optional[Dict[str, Any]]:
     clean_vote = vote_type.strip().lower()
-    if clean_vote not in {"confirm", "inaccurate", "worsened"}:
-        raise ValueError("vote_type must be 'confirm', 'inaccurate', or 'worsened'.")
-    if not user_id.strip():
+    if clean_vote not in {"confirm", "cannot_confirm", "inaccurate", "worsened"}:
+        raise ValueError("vote_type must be 'confirm', 'cannot_confirm', 'inaccurate', or 'worsened'.")
+    clean_uid = user_id.strip()
+    if not clean_uid:
         raise ValueError("Authenticated user_id is required to confirm an incident.")
 
     target = next((i for i in INCIDENTS_WORKFLOW_STORE if i["id"] == incident_id), None)
@@ -856,25 +862,38 @@ def apply_community_confirmation(
         raise PermissionError(
             f"Community confirmation is unavailable for incidents in status '{target.get('status')}'."
         )
+    if str(target.get("user_id") or "").strip() == clean_uid:
+        raise PermissionError("The original reporter cannot confirm or respond to their own incident.")
 
     votes = INCIDENT_CONFIRMATIONS_STORE.setdefault(incident_id, {})
-    already_voted = user_id in votes
-    previous_vote = votes[user_id]["vote_type"] if already_voted else None
+    already_voted = clean_uid in votes
+    previous_vote = votes[clean_uid]["vote_type"] if already_voted else None
     if already_voted and previous_vote == clean_vote:
         raise FileExistsError("Duplicate confirmation from the same user.")
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    votes[user_id] = {
+    votes[clean_uid] = {
         "vote_type": clean_vote,
         "note": note.strip(),
         "updated_at": now_iso,
     }
 
     target["confirm_count"] = sum(1 for v in votes.values() if v["vote_type"] == "confirm")
+    target["cannot_confirm_count"] = sum(1 for v in votes.values() if v["vote_type"] == "cannot_confirm")
     target["inaccurate_count"] = sum(1 for v in votes.values() if v["vote_type"] == "inaccurate")
     target["worsened_count"] = sum(1 for v in votes.values() if v["vote_type"] == "worsened")
     target["updated_at"] = now_iso
 
+    eff_threshold = max(1, int(threshold or COMMUNITY_CONFIRM_THRESHOLD))
+    target["community_confirm_threshold"] = eff_threshold
+    if target.get("status") == "verified" or target.get("community_verification_status") == "officially_verified":
+        target["community_verification_status"] = "officially_verified"
+    elif target["confirm_count"] >= eff_threshold:
+        target["community_verification_status"] = "community_confirmed"
+    else:
+        target["community_verification_status"] = "community_unverified"
+
+    # Never treat cannot_confirm as proof of falsehood; never hide or delete reports.
     if target["inaccurate_count"] >= 2 and not target.get("stale_flagged_at"):
         target["stale_flagged_at"] = now_iso
         target["is_stale"] = True
@@ -939,6 +958,8 @@ def apply_authority_action(
     next_status = status_map[act]
     target["status"] = next_status
     target["public_map_visible"] = next_status in PUBLIC_MAP_STATUSES
+    if next_status == "verified":
+        target["community_verification_status"] = "officially_verified"
     if severity:
         target["severity"] = severity
     target["verified_by"] = actor_name

@@ -429,25 +429,85 @@ class SupabaseIncidentRepository
     required String voteType,
     String note = '',
   }) async {
-    if (userId.trim().isEmpty) {
+    final cleanUid = userId.trim();
+    final cleanVote = voteType.trim().toLowerCase();
+    if (cleanUid.isEmpty) {
       throw StateError('Authentication required to confirm an incident.');
+    }
+    if (!const {'confirm', 'cannot_confirm', 'inaccurate', 'worsened'}
+        .contains(cleanVote)) {
+      throw StateError('Invalid community response type.');
     }
     try {
       await _client
           .from('incident_confirmations')
-          .insert(<String, dynamic>{
-            'incident_id': incidentId,
-            'user_id': userId.trim(),
-            'vote_type': voteType.trim().toLowerCase(),
-            'note': note.trim(),
-          })
+          .upsert(
+            <String, dynamic>{
+              'incident_id': incidentId,
+              'user_id': cleanUid,
+              'vote_type': cleanVote,
+              'note': note.trim(),
+              'updated_at': DateTime.now().toUtc().toIso8601String(),
+            },
+            onConflict: 'incident_id,user_id',
+          )
           .timeout(AppConfig.requestTimeout);
     } on PostgrestException catch (pgErr) {
-      if (pgErr.code == '23505') {
-        throw StateError('You have already submitted feedback for this report.');
+      final msg = pgErr.message.toLowerCase();
+      if (msg.contains('original reporter') || msg.contains('own incident')) {
+        throw StateError(
+          'You cannot confirm or respond to your own incident report.',
+        );
+      }
+      if (pgErr.code == '42501') {
+        throw StateError(
+          'Permission denied: you can only submit your own response on eligible incidents.',
+        );
       }
       rethrow;
     }
+  }
+
+  /// Loads the authenticated citizen's own previous responses from Supabase.
+  Future<Map<String, String>> fetchMyIncidentResponses({
+    required String userId,
+  }) async {
+    final cleanUid = userId.trim();
+    if (cleanUid.isEmpty) return const {};
+    try {
+      final rows = await _client
+          .from('incident_confirmations')
+          .select('incident_id, vote_type')
+          .eq('user_id', cleanUid)
+          .timeout(AppConfig.requestTimeout);
+      final out = <String, String>{};
+      for (final row in (rows as List<dynamic>).whereType<Map<String, dynamic>>()) {
+        final incId = (row['incident_id'] ?? '').toString();
+        final vote = (row['vote_type'] ?? '').toString().toLowerCase();
+        if (incId.isNotEmpty && vote.isNotEmpty) {
+          out[incId] = vote;
+        }
+      }
+      return out;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Fetches the single source-of-truth community confirmation threshold from DB.
+  Future<int> fetchCommunityConfirmThreshold() async {
+    try {
+      final row = await _client
+          .from('incident_verification_config')
+          .select('int_value')
+          .eq('config_key', 'community_confirm_threshold')
+          .maybeSingle()
+          .timeout(const Duration(seconds: 5));
+      final val = row?['int_value'];
+      if (val is int && val >= 1) return val;
+      if (val is num && val.toInt() >= 1) return val.toInt();
+    } catch (_) {}
+    return IncidentReport.defaultCommunityConfirmThreshold;
   }
 
   @override

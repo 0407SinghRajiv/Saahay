@@ -258,7 +258,27 @@ void main() {
     expect(pothole.status, 'pending_verification');
     expect(provider.publicMapIncidents.any((i) => i.id == pothole.id), isFalse);
 
-    // 3. Community confirmation increments once and blocks duplicate confirm from same user
+    // 3. Original reporter cannot confirm their own report
+    expect(
+      () => provider.confirmPublicIncident(
+        incidentId: critical.id,
+        voteType: 'confirm',
+      ),
+      throwsStateError,
+    );
+
+    // Switch to a second independent citizen to confirm once and block duplicate confirm
+    const otherCitizen = CitizenUser(
+      id: 'cit-risk-2',
+      fullName: 'Vikram Sawant',
+      email: 'vikram@example.com',
+      phone: '9876543211',
+      taluka: 'Chiplun',
+      role: 'Resident',
+    );
+    provider.syncAuthenticatedUser(otherCitizen);
+    await provider.loadPublicMapIncidents(force: true);
+
     await provider.confirmPublicIncident(
       incidentId: critical.id,
       voteType: 'confirm',

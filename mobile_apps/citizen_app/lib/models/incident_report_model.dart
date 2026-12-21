@@ -29,8 +29,10 @@ class IncidentReport {
     this.officialWarning = false,
     this.escalatedAlertId,
     this.confirmCount = 0,
+    this.cannotConfirmCount = 0,
     this.inaccurateCount = 0,
     this.worsenedCount = 0,
+    this.communityVerificationStatus = 'community_unverified',
     this.duplicateOfId,
     this.staleFlaggedAt,
     this.lastRevalidatedAt,
@@ -70,9 +72,13 @@ class IncidentReport {
   final bool authorityNotified;
   final bool officialWarning;
   final String? escalatedAlertId;
+  static const int defaultCommunityConfirmThreshold = 3;
+
   final int confirmCount;
+  final int cannotConfirmCount;
   final int inaccurateCount;
   final int worsenedCount;
+  final String communityVerificationStatus;
   final String? duplicateOfId;
   final DateTime? staleFlaggedAt;
   final DateTime? lastRevalidatedAt;
@@ -121,11 +127,32 @@ class IncidentReport {
         _ => 'Pending Review',
       };
 
+  /// Canonical 3-tier verification state that preserves existing `status`.
+  String get resolvedCommunityStatus {
+    if (status.toLowerCase() == 'verified' ||
+        communityVerificationStatus.toLowerCase() == 'officially_verified') {
+      return 'officially_verified';
+    }
+    if (communityVerificationStatus.toLowerCase() == 'community_confirmed') {
+      return 'community_confirmed';
+    }
+    return 'community_unverified';
+  }
+
+  /// Clear citizen-facing verification label for the 3-tier model.
+  String get communityVerificationLabel => switch (resolvedCommunityStatus) {
+        'officially_verified' => 'Officially Verified',
+        'community_confirmed' => 'Community Confirmed',
+        _ => 'Community Unverified',
+      };
+
   IncidentReport copyWith({
     String? status,
     int? confirmCount,
+    int? cannotConfirmCount,
     int? inaccurateCount,
     int? worsenedCount,
+    String? communityVerificationStatus,
     DateTime? staleFlaggedAt,
     String? staleReason,
     bool? officialWarning,
@@ -159,8 +186,11 @@ class IncidentReport {
         officialWarning: officialWarning ?? this.officialWarning,
         escalatedAlertId: escalatedAlertId,
         confirmCount: confirmCount ?? this.confirmCount,
+        cannotConfirmCount: cannotConfirmCount ?? this.cannotConfirmCount,
         inaccurateCount: inaccurateCount ?? this.inaccurateCount,
         worsenedCount: worsenedCount ?? this.worsenedCount,
+        communityVerificationStatus:
+            communityVerificationStatus ?? this.communityVerificationStatus,
         duplicateOfId: duplicateOfId,
         staleFlaggedAt: staleFlaggedAt ?? this.staleFlaggedAt,
         lastRevalidatedAt: lastRevalidatedAt,
@@ -202,8 +232,10 @@ class IncidentReport {
         'official_warning': officialWarning,
         'escalated_alert_id': escalatedAlertId,
         'confirm_count': confirmCount,
+        'cannot_confirm_count': cannotConfirmCount,
         'inaccurate_count': inaccurateCount,
         'worsened_count': worsenedCount,
+        'community_verification_status': resolvedCommunityStatus,
         'duplicate_of_id': duplicateOfId,
         if (staleFlaggedAt != null)
           'stale_flagged_at': staleFlaggedAt!.toIso8601String(),
@@ -265,8 +297,13 @@ class IncidentReport {
       officialWarning: raw['official_warning'] == true,
       escalatedAlertId: raw['escalated_alert_id']?.toString(),
       confirmCount: _toIntOrZero(raw['confirm_count']),
+      cannotConfirmCount: _toIntOrZero(raw['cannot_confirm_count']),
       inaccurateCount: _toIntOrZero(raw['inaccurate_count']),
       worsenedCount: _toIntOrZero(raw['worsened_count']),
+      communityVerificationStatus: _resolveInitialCommunityStatus(
+        raw['community_verification_status'],
+        (raw['status'] ?? '').toString(),
+      ),
       duplicateOfId: raw['duplicate_of_id']?.toString(),
       staleFlaggedAt: staleFlaggedAt,
       lastRevalidatedAt: lastRevalidatedAt,
@@ -298,6 +335,18 @@ int _toIntOrZero(dynamic raw) {
   if (raw is int) return raw;
   if (raw is num) return raw.toInt();
   return int.tryParse(raw?.toString() ?? '') ?? 0;
+}
+
+String _resolveInitialCommunityStatus(dynamic rawComm, String rawStatus) {
+  final lowerStatus = rawStatus.trim().toLowerCase();
+  if (lowerStatus == 'verified') return 'officially_verified';
+  final lowerComm = (rawComm ?? '').toString().trim().toLowerCase();
+  if (lowerComm == 'officially_verified' ||
+      lowerComm == 'community_confirmed' ||
+      lowerComm == 'community_unverified') {
+    return lowerComm;
+  }
+  return 'community_unverified';
 }
 
 String _formatTimestamp(DateTime? dt) {

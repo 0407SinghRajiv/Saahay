@@ -39,6 +39,7 @@ from sms_service import (
 )
 from incident_workflow import (
     AUTHORITY_NOTIFICATIONS_STORE,
+    COMMUNITY_CONFIRM_THRESHOLD,
     INCIDENTS_WORKFLOW_STORE,
     INCIDENT_CONFIRMATIONS_STORE,
     PUBLIC_MAP_STATUSES,
@@ -2886,7 +2887,11 @@ async def get_public_map_incidents(
         merged.append(item)
 
     merged.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
-    return {"incidents": merged, "count": len(merged)}
+    return {
+        "incidents": merged,
+        "count": len(merged),
+        "community_confirm_threshold": COMMUNITY_CONFIRM_THRESHOLD,
+    }
 
 @app.get("/incidents/authority-queue")
 def get_authority_incident_queue(
@@ -3002,7 +3007,12 @@ def confirm_incident_endpoint(incident_id: str, req: IncidentConfirmRequest):
 
     if updated is None:
         raise HTTPException(status_code=404, detail="Incident record not found")
-    return {"success": True, "incident": updated}
+    return {
+        "success": True,
+        "incident": updated,
+        "my_response": req.vote_type.strip().lower(),
+        "community_confirm_threshold": COMMUNITY_CONFIRM_THRESHOLD,
+    }
 
 @app.post("/incidents/stale-sweep")
 def trigger_stale_sweep():

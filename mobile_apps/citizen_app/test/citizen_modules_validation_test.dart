@@ -605,8 +605,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Flood Reported in Khed (Unverified)'), findsOneWidget);
-    await tester.tap(find.text('Flood Reported in Khed (Unverified)'));
+    expect(find.text('Chinchnaka Flood Marker'), findsOneWidget);
+    expect(find.text('Community Unverified'), findsOneWidget);
+    await tester.tap(find.textContaining('View on Map'));
     await tester.pumpAndSettle();
 
     expect(notifRepo.markedReadIds, contains('notif-nav-1'));
@@ -627,6 +628,125 @@ void main() {
 
     expect(find.textContaining('17.72480°N, 73.39640°E'), findsOneWidget);
     expect(find.text('Road submerged near Chinchnaka'), findsOneWidget);
+
+    provider.dispose();
+  });
+
+  testWidgets('Alert UI enforces reporter self-block, vote switching, threshold promotion, and clear counts', (tester) async {
+    final repo = _ControlledIncidentRepo();
+    final notifRepo = _FakeNotificationRepo();
+    final cache = DashboardCacheService(
+      database: OfflineDatabaseService(backend: FallbackOfflineStorageBackend()),
+    );
+
+    const reporter = CitizenUser(
+      id: 'cit-reporter-1',
+      fullName: 'Reporter',
+      email: 'r@example.com',
+      phone: '9820000001',
+      taluka: 'Khed',
+      role: 'resident',
+      emailConfirmed: true,
+    );
+
+    final inc = IncidentReport(
+      id: 'inc-verif-ui-1',
+      referenceId: 'INC-UI-1',
+      userId: reporter.id,
+      category: 'Flood',
+      title: 'Khed Bridge Flooding',
+      severity: 'High',
+      taluka: 'Khed',
+      locationNote: 'Khed Bridge',
+      description: 'Knee-deep water on bridge approach',
+      latitude: 17.7248,
+      longitude: 73.3964,
+      isGeoVerified: true,
+      reportedAtLabel: 'Just now',
+      status: 'community_reported',
+      communityVerificationStatus: 'community_unverified',
+      confirmCount: 2,
+      cannotConfirmCount: 0,
+      inaccurateCount: 0,
+      createdAt: DateTime.now().toUtc(),
+    );
+    repo.rows.add(inc);
+    notifRepo.serverRows.add(
+      CitizenNotification(
+        id: 'notif-ui-1',
+        incidentId: inc.id,
+        recipientUserId: khedUser.id,
+        taluka: 'Khed',
+        title: 'Flood Reported in Khed (Unverified)',
+        message: 'Knee-deep water on bridge approach',
+        incidentCategory: 'Flood',
+        severity: 'High',
+        latitude: 17.7248,
+        longitude: 73.3964,
+        createdAt: DateTime.now().toUtc(),
+      ),
+    );
+
+    final provider = CitizenAppProvider(
+      apiService: SahaayApiService(
+        baseUrl: 'https://test.sahaay.local',
+        client: MockClient((req) async {
+          if (req.url.path.endsWith('/confirm')) {
+            return http.Response('Not found', 404);
+          }
+          return http.Response('{}', 200);
+        }),
+      ),
+      locationService: _ConfigurableLocationService(
+        const LocationFetchResult(status: LocationStateStatus.denied),
+      ),
+      cacheService: cache,
+      incidentRepository: repo,
+      notificationRepository: notifRepo,
+      enableAutoInit: false,
+    );
+
+    // 1. Original reporter cannot confirm their own incident
+    provider.syncAuthenticatedUser(reporter);
+    await provider.loadPublicMapIncidents(force: true);
+    await expectLater(
+      provider.confirmPublicIncident(incidentId: inc.id, voteType: 'confirm'),
+      throwsStateError,
+    );
+
+    // 2. Citizen B opens Alert UI, taps Cannot Confirm, then switches to Confirm Incident (hits threshold 3 -> Community Confirmed)
+    provider.syncAuthenticatedUser(khedUser);
+    await provider.loadNotifications(force: true);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: provider,
+        child: MaterialApp(
+          theme: AppTheme.lightTheme,
+          home: const DisasterAlertsScreen(embedded: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Community Unverified'), findsOneWidget);
+    expect(find.text('Confirmed: 2/3'), findsOneWidget);
+    expect(find.text('Cannot Confirm: 0'), findsOneWidget);
+    expect(find.text('Incorrect: 0'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Cannot Confirm'));
+    await tester.tap(find.text('Cannot Confirm'));
+    await tester.pumpAndSettle();
+    expect(find.text('Cannot Confirm: 1'), findsOneWidget);
+    expect(find.text('Community Unverified'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Confirm Incident'));
+    await tester.tap(find.text('Confirm Incident'));
+    await tester.pumpAndSettle();
+    expect(find.text('Cannot Confirm: 0'), findsOneWidget);
+    expect(find.text('Confirmed: 3/3'), findsOneWidget);
+    expect(find.text('Community Confirmed'), findsOneWidget);
+    expect(find.text('Officially Verified'), findsNothing);
 
     provider.dispose();
   });

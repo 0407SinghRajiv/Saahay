@@ -200,6 +200,9 @@ class CitizenAppProvider extends ChangeNotifier {
   late List<IncidentReport> _publicMapIncidents;
   late List<CitizenNotification> _notifications;
   final Map<String, String> _myVotedIncidentActions = {};
+  final Set<String> _inFlightVoteIncidentIds = {};
+  int _communityConfirmThreshold =
+      IncidentReport.defaultCommunityConfirmThreshold;
   late List<LostFoundEntry> _lostFoundEntries;
 
   bool _smsAlertsEnabled = true;
@@ -360,6 +363,29 @@ class CitizenAppProvider extends ChangeNotifier {
   DateTime? get publicMapIncidentsSyncedAt => _publicMapIncidentsSyncedAt;
   String? myVoteForIncident(String incidentId) =>
       _myVotedIncidentActions[incidentId];
+  int get communityConfirmThreshold => _communityConfirmThreshold;
+  bool isSubmittingVoteForIncident(String incidentId) =>
+      _inFlightVoteIncidentIds.contains(incidentId);
+
+  /// Finds the live incident record matching a community notification so the
+  /// Alert UI can display its photo, description, counts, and response controls.
+  IncidentReport? findIncidentForNotification(CitizenNotification notification) {
+    final targetId = notification.incidentId.trim();
+    if (targetId.isEmpty) return null;
+    for (final inc in _publicMapIncidents) {
+      if (inc.id == targetId || inc.referenceId == targetId) return inc;
+    }
+    for (final inc in _incidents) {
+      if (inc.id == targetId || inc.referenceId == targetId) return inc;
+    }
+    return null;
+  }
+
+  /// True when the currently signed-in citizen originally filed [incident].
+  bool isOwnIncident(IncidentReport incident) {
+    final uid = _syncedUserId;
+    return uid != null && uid.isNotEmpty && incident.userId == uid;
+  }
   String? get focusedIncidentId => _focusedIncidentId;
 
   /// Requests the Disaster Map tab to center on and open [incidentId].
@@ -1441,15 +1467,29 @@ class CitizenAppProvider extends ChangeNotifier {
       if (repo is RiskWorkflowIncidentRepository) {
         final riskRepo = repo as RiskWorkflowIncidentRepository;
         try {
-          final supabasePublic = await riskRepo.fetchPublicMapIncidents(limit: 60);
-          for (final item in supabasePublic) {
-            if (item.isPublicMapVisible) {
-              combined[item.id] = item;
-            }
+        final supabasePublic = await riskRepo.fetchPublicMapIncidents(limit: 60);
+        for (final item in supabasePublic) {
+          if (item.isPublicMapVisible) {
+            combined[item.id] = item;
           }
-          _publicIncidentsUnsub ??= riskRepo.subscribeToPublicMapIncidents(
-            onChanged: () => loadPublicMapIncidents(force: true),
+        }
+        if (riskRepo is SupabaseIncidentRepository &&
+            _syncedUserId != null &&
+            _syncedUserId!.isNotEmpty) {
+          final myVotes = await riskRepo.fetchMyIncidentResponses(
+            userId: _syncedUserId!,
           );
+          if (myVotes.isNotEmpty) {
+            _myVotedIncidentActions.addAll(myVotes);
+          }
+          final dbThreshold = await riskRepo.fetchCommunityConfirmThreshold();
+          if (dbThreshold >= 1) {
+            _communityConfirmThreshold = dbThreshold;
+          }
+        }
+        _publicIncidentsUnsub ??= riskRepo.subscribeToPublicMapIncidents(
+          onChanged: () => loadPublicMapIncidents(force: true),
+        );
         } catch (_) {}
       }
       if (!_connectivity.isOffline) {
@@ -1498,7 +1538,15 @@ class CitizenAppProvider extends ChangeNotifier {
     );
   }
 
-  /// Submits a citizen confirmation, inaccuracy flag, or condition-worsened report.
+  /// Submits or updates a citizen's community verification response
+  /// (`confirm`, `cannot_confirm`, `inaccurate`, or `worsened`).
+  ///
+  /// Enforces:
+  /// - Authenticated user required
+  /// - Original reporter cannot confirm/respond to their own incident
+  /// - Duplicate identical response blocked; switching response updates counts
+  /// - Threshold promotes `community_unverified` -> `community_confirmed` (NEVER `officially_verified`)
+  /// - Real failures are surfaced cleanly instead of silently dropped
   Future<void> confirmPublicIncident({
     required String incidentId,
     required String voteType,
@@ -1509,53 +1557,142 @@ class CitizenAppProvider extends ChangeNotifier {
       throw StateError('Sign in to confirm or update incident reports.');
     }
     final cleanVote = voteType.trim().toLowerCase();
-    if (_myVotedIncidentActions[incidentId] == cleanVote) {
+    if (!const {'confirm', 'cannot_confirm', 'inaccurate', 'worsened'}
+        .contains(cleanVote)) {
+      throw StateError('Unsupported response type.');
+    }
+    if (_inFlightVoteIncidentIds.contains(incidentId)) {
+      throw StateError('Your response is already being submitted. Please wait.');
+    }
+
+    IncidentReport? target;
+    for (final inc in _publicMapIncidents) {
+      if (inc.id == incidentId) {
+        target = inc;
+        break;
+      }
+    }
+    if (target == null) {
+      for (final inc in _incidents) {
+        if (inc.id == incidentId) {
+          target = inc;
+          break;
+        }
+      }
+    }
+    if (target != null && target.userId.isNotEmpty && target.userId == userId) {
+      throw StateError(
+        'You cannot confirm or respond to your own incident report.',
+      );
+    }
+
+    final previousVote = _myVotedIncidentActions[incidentId];
+    if (previousVote == cleanVote) {
       throw StateError('You already recorded this feedback on this incident.');
     }
 
-    final repo = _incidentRepo;
-    IncidentReport? backendUpdated;
-    var saved = false;
-    if (repo is RiskWorkflowIncidentRepository) {
-      try {
-        await (repo as RiskWorkflowIncidentRepository).confirmIncident(
-          incidentId: incidentId,
-          userId: userId,
-          voteType: cleanVote,
-          note: note,
-        );
-        saved = true;
-      } catch (err) {
-        if (err.toString().contains('already')) rethrow;
-      }
-    }
-    try {
-      backendUpdated = await _apiService.confirmIncident(
-        incidentId: incidentId,
-        userId: userId,
-        voteType: cleanVote,
-        note: note,
-      );
-      if (backendUpdated != null) saved = true;
-    } catch (_) {
-      if (!saved) {
-        // Optimistic local count increment when running against mock repo in tests.
-      }
-    }
-
-    _myVotedIncidentActions[incidentId] = cleanVote;
-    _publicMapIncidents = _publicMapIncidents.map((inc) {
-      if (inc.id != incidentId) return inc;
-      if (backendUpdated != null) return backendUpdated;
-      return inc.copyWith(
-        confirmCount: cleanVote == 'confirm' ? inc.confirmCount + 1 : inc.confirmCount,
-        inaccurateCount:
-            cleanVote == 'inaccurate' ? inc.inaccurateCount + 1 : inc.inaccurateCount,
-        worsenedCount:
-            cleanVote == 'worsened' ? inc.worsenedCount + 1 : inc.worsenedCount,
-      );
-    }).toList();
+    _inFlightVoteIncidentIds.add(incidentId);
     notifyListeners();
+
+    try {
+      final repo = _incidentRepo;
+      IncidentReport? backendUpdated;
+      var saved = false;
+      Object? lastErr;
+
+      if (repo is RiskWorkflowIncidentRepository) {
+        try {
+          await (repo as RiskWorkflowIncidentRepository).confirmIncident(
+            incidentId: incidentId,
+            userId: userId,
+            voteType: cleanVote,
+            note: note,
+          );
+          saved = true;
+        } catch (err) {
+          lastErr = err;
+          final msg = err.toString().toLowerCase();
+          if (msg.contains('already') ||
+              msg.contains('own incident') ||
+              msg.contains('permission denied')) {
+            rethrow;
+          }
+        }
+      }
+
+      if (!_connectivity.isOffline) {
+        try {
+          backendUpdated = await _apiService.confirmIncident(
+            incidentId: incidentId,
+            userId: userId,
+            voteType: cleanVote,
+            note: note,
+          );
+          if (backendUpdated != null) saved = true;
+        } catch (err) {
+          lastErr ??= err;
+          final msg = err.toString().toLowerCase();
+          if (msg.contains('own incident') || msg.contains('403')) {
+            throw StateError(
+              'You cannot confirm or respond to your own incident report.',
+            );
+          }
+        }
+      }
+
+      if (!saved) {
+        throw lastErr ??
+            StateError(
+              'Unable to submit your response right now. Check your connection and retry.',
+            );
+      }
+
+      _myVotedIncidentActions[incidentId] = cleanVote;
+      _publicMapIncidents = _publicMapIncidents.map((inc) {
+        if (inc.id != incidentId) return inc;
+        if (backendUpdated != null) return backendUpdated;
+
+        var nextConfirm = inc.confirmCount;
+        var nextCannot = inc.cannotConfirmCount;
+        var nextInaccurate = inc.inaccurateCount;
+        var nextWorsened = inc.worsenedCount;
+
+        // Decrement previous vote when the same citizen switches response
+        if (previousVote == 'confirm' && nextConfirm > 0) nextConfirm--;
+        if (previousVote == 'cannot_confirm' && nextCannot > 0) nextCannot--;
+        if (previousVote == 'inaccurate' && nextInaccurate > 0) nextInaccurate--;
+        if (previousVote == 'worsened' && nextWorsened > 0) nextWorsened--;
+
+        // Increment newly selected response
+        if (cleanVote == 'confirm') nextConfirm++;
+        if (cleanVote == 'cannot_confirm') nextCannot++;
+        if (cleanVote == 'inaccurate') nextInaccurate++;
+        if (cleanVote == 'worsened') nextWorsened++;
+
+        // Promote to community_confirmed only; NEVER officially_verified
+        final nextCommStatus = inc.resolvedCommunityStatus == 'officially_verified'
+            ? 'officially_verified'
+            : (nextConfirm >= _communityConfirmThreshold
+                ? 'community_confirmed'
+                : 'community_unverified');
+
+        return inc.copyWith(
+          confirmCount: nextConfirm,
+          cannotConfirmCount: nextCannot,
+          inaccurateCount: nextInaccurate,
+          worsenedCount: nextWorsened,
+          communityVerificationStatus: nextCommStatus,
+        );
+      }).toList();
+      unawaited(_cacheService.savePublicMapIncidents(_publicMapIncidents));
+      // Refresh authoritative server state asynchronously when Supabase is active
+      if (repo is SupabaseIncidentRepository) {
+        unawaited(loadPublicMapIncidents(force: true));
+      }
+    } finally {
+      _inFlightVoteIncidentIds.remove(incidentId);
+      notifyListeners();
+    }
   }
 
   bool _hasValidCoordinates(double? lat, double? lng) {

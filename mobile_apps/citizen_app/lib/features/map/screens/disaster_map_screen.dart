@@ -220,7 +220,6 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     CitizenAppProvider provider,
     IncidentReport incident,
   ) {
-    final (statusColor, statusSoft) = _incidentStatusStyle(incident.status);
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -243,9 +242,17 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                   runSpacing: 6,
                   children: [
                     StatusBadge(
-                      label: current.statusDisplayLabel,
-                      color: statusColor,
-                      backgroundColor: statusSoft,
+                      label: current.communityVerificationLabel,
+                      color: current.resolvedCommunityStatus == 'officially_verified'
+                          ? AppColors.safeGreen
+                          : (current.resolvedCommunityStatus == 'community_confirmed'
+                              ? AppColors.primaryBlue
+                              : AppColors.warningOrange),
+                      backgroundColor: current.resolvedCommunityStatus == 'officially_verified'
+                          ? AppColors.safeGreenSoft
+                          : (current.resolvedCommunityStatus == 'community_confirmed'
+                              ? AppColors.primaryBlueSoft
+                              : AppColors.warningOrangeSoft),
                       showDot: true,
                     ),
                     StatusBadge(

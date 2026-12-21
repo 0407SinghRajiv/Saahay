@@ -6,6 +6,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../models/alert_model.dart';
 import '../../../models/citizen_notification_model.dart';
+import '../../../models/incident_report_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
@@ -33,8 +34,36 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
       provider.markAlertsAsRead();
       if (provider.enableAutoInit) {
         provider.loadNotifications();
+        provider.loadPublicMapIncidents();
       }
     });
+  }
+
+  Future<void> _submitCommunityResponse(
+    BuildContext context,
+    CitizenAppProvider provider,
+    CitizenNotification notification,
+    String voteType,
+  ) async {
+    try {
+      await provider.markNotificationRead(notification.id);
+      await provider.confirmPublicIncident(
+        incidentId: notification.incidentId,
+        voteType: voteType,
+      );
+      if (!context.mounted) return;
+      final label = switch (voteType) {
+        'confirm' => 'Confirmation recorded.',
+        'cannot_confirm' => 'Response saved: Cannot Confirm.',
+        'inaccurate' => 'Flagged as incorrect for review.',
+        _ => 'Response saved.',
+      };
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(label)));
+    } catch (err) {
+      if (!context.mounted) return;
+      final msg = err is StateError ? err.message.toString() : 'Unable to save response. Please retry.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
   }
 
   Future<void> _openIncidentNotification(
@@ -117,11 +146,29 @@ class _DisasterAlertsScreenState extends State<DisasterAlertsScreen> {
                   ),
                   const SizedBox(height: 8),
                   ...communityNotifications.map(
-                    (notif) => _CommunityNotificationCard(
-                      notification: notif,
-                      onTap: () =>
-                          _openIncidentNotification(context, provider, notif),
-                    ),
+                    (notif) {
+                      final inc = provider.findIncidentForNotification(notif);
+                      final isOwn = inc != null && provider.isOwnIncident(inc);
+                      final myVote = provider.myVoteForIncident(notif.incidentId);
+                      final isSubmitting =
+                          provider.isSubmittingVoteForIncident(notif.incidentId);
+                      return _CommunityNotificationCard(
+                        notification: notif,
+                        incident: inc,
+                        isOwnReport: isOwn,
+                        myVote: myVote,
+                        isSubmittingVote: isSubmitting,
+                        confirmThreshold: provider.communityConfirmThreshold,
+                        onTap: () =>
+                            _openIncidentNotification(context, provider, notif),
+                        onRespond: (voteType) => _submitCommunityResponse(
+                          context,
+                          provider,
+                          notif,
+                          voteType,
+                        ),
+                      );
+                    },
                   ),
                   const SizedBox(height: 16),
                 ],
@@ -247,23 +294,70 @@ class _CommunityNotificationCard extends StatelessWidget {
   const _CommunityNotificationCard({
     required this.notification,
     required this.onTap,
+    required this.onRespond,
+    this.incident,
+    this.isOwnReport = false,
+    this.myVote,
+    this.isSubmittingVote = false,
+    this.confirmThreshold = IncidentReport.defaultCommunityConfirmThreshold,
   });
 
   final CitizenNotification notification;
+  final IncidentReport? incident;
+  final bool isOwnReport;
+  final String? myVote;
+  final bool isSubmittingVote;
+  final int confirmThreshold;
   final VoidCallback onTap;
+  final ValueChanged<String> onRespond;
+
+  (String label, Color color, Color soft) _statusBadgeStyle() {
+    final resolved = incident?.resolvedCommunityStatus ??
+        (notification.isUnverifiedReport
+            ? 'community_unverified'
+            : 'officially_verified');
+    return switch (resolved) {
+      'officially_verified' => (
+          'Officially Verified',
+          AppColors.safeGreen,
+          AppColors.safeGreenSoft,
+        ),
+      'community_confirmed' => (
+          'Community Confirmed',
+          AppColors.primaryBlue,
+          AppColors.primaryBlueSoft,
+        ),
+      _ => (
+          'Community Unverified',
+          AppColors.warningOrange,
+          AppColors.warningOrangeSoft,
+        ),
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
     final isUnread = !notification.isRead;
-    final badgeColor = notification.isUnverifiedReport
-        ? AppColors.warningOrange
-        : AppColors.emergencyRed;
-    final badgeSoft = notification.isUnverifiedReport
-        ? AppColors.warningOrangeSoft
-        : AppColors.emergencyRedSoft;
+    final (statusLabel, badgeColor, badgeSoft) = _statusBadgeStyle();
+    final categoryLabel = (incident?.category.isNotEmpty == true)
+        ? incident!.category
+        : notification.incidentCategory;
+    final descriptionText = (incident?.description.isNotEmpty == true)
+        ? incident!.description
+        : notification.message;
+    final locationText = (incident?.locationNote.isNotEmpty == true)
+        ? '${incident!.taluka} • ${incident!.locationNote}'
+        : notification.taluka;
+    final timeText = (incident?.reportedAtLabel.isNotEmpty == true)
+        ? incident!.reportedAtLabel
+        : notification.timeLabel;
+    final photoUrl = incident?.photoSignedUrl ?? '';
+    final confirmCount = incident?.confirmCount ?? 0;
+    final cannotConfirmCount = incident?.cannotConfirmCount ?? 0;
+    final inaccurateCount = incident?.inaccurateCount ?? 0;
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.only(bottom: 12),
       child: Card(
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppTheme.radiusCard),
@@ -274,88 +368,244 @@ class _CommunityNotificationCard extends StatelessWidget {
             width: isUnread ? 1.4 : 1.0,
           ),
         ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppTheme.radiusCard),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    StatusBadge(
-                      label: notification.isUnverifiedReport
-                          ? 'Citizen Report • Unverified'
-                          : 'Verified Incident',
-                      color: badgeColor,
-                      backgroundColor: badgeSoft,
-                      showDot: isUnread,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  StatusBadge(
+                    label: statusLabel,
+                    color: badgeColor,
+                    backgroundColor: badgeSoft,
+                    showDot: true,
+                  ),
+                  StatusBadge(
+                    label: categoryLabel,
+                    color: AppColors.primaryNavy,
+                    backgroundColor: AppColors.surfaceSubtle,
+                  ),
+                  Text(
+                    timeText,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: AppColors.textMuted,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                (incident?.title.isNotEmpty == true)
+                    ? incident!.title
+                    : notification.title,
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      color: AppColors.primaryNavy,
+                      fontWeight: isUnread ? FontWeight.w700 : FontWeight.w600,
                     ),
-                    StatusBadge(
-                      label: notification.taluka,
+              ),
+              const SizedBox(height: 3),
+              Text(
+                locationText,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: AppColors.primaryBlue,
-                      backgroundColor: AppColors.primaryBlueSoft,
+                      fontWeight: FontWeight.w500,
                     ),
-                    Text(
-                      notification.timeLabel,
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                            color: AppColors.textMuted,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                descriptionText,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppColors.textSecondary,
                     ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  notification.title,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: AppColors.primaryNavy,
-                        fontWeight: isUnread ? FontWeight.w700 : FontWeight.w600,
-                      ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  notification.message,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: AppColors.textSecondary,
-                      ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.location_on_outlined,
-                      size: 14,
-                      color: AppColors.primaryBlue,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        notification.hasCoordinates
-                            ? 'View exact marker (${notification.latitude!.toStringAsFixed(4)}, ${notification.longitude!.toStringAsFixed(4)})'
-                            : 'Open on Disaster Map',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                              color: AppColors.primaryBlue,
-                              fontWeight: FontWeight.w600,
-                            ),
-                      ),
-                    ),
-                    const Icon(
-                      Icons.chevron_right_rounded,
-                      size: 16,
-                      color: AppColors.primaryBlue,
-                    ),
-                  ],
+              ),
+              if (photoUrl.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(AppTheme.radiusInner),
+                  child: Image.network(
+                    photoUrl,
+                    height: 140,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
                 ),
               ],
-            ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  _CountChip(
+                    icon: Icons.thumb_up_alt_outlined,
+                    label: 'Confirmed: $confirmCount/$confirmThreshold',
+                    color: AppColors.safeGreen,
+                  ),
+                  _CountChip(
+                    icon: Icons.help_outline_rounded,
+                    label: 'Cannot Confirm: $cannotConfirmCount',
+                    color: AppColors.textSecondary,
+                  ),
+                  _CountChip(
+                    icon: Icons.flag_outlined,
+                    label: 'Incorrect: $inaccurateCount',
+                    color: AppColors.warningOrange,
+                  ),
+                ],
+              ),
+              if (isOwnReport) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Your report — you cannot confirm or respond to your own incident.',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: AppColors.textMuted,
+                        fontStyle: FontStyle.italic,
+                      ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _ResponseButton(
+                    label: 'Confirm Incident',
+                    icon: Icons.thumb_up_alt_outlined,
+                    selected: myVote == 'confirm',
+                    disabled: isOwnReport || isSubmittingVote || myVote == 'confirm',
+                    activeColor: AppColors.safeGreen,
+                    onPressed: () => onRespond('confirm'),
+                  ),
+                  _ResponseButton(
+                    label: 'Cannot Confirm',
+                    icon: Icons.help_outline_rounded,
+                    selected: myVote == 'cannot_confirm',
+                    disabled: isOwnReport ||
+                        isSubmittingVote ||
+                        myVote == 'cannot_confirm',
+                    activeColor: AppColors.primaryBlue,
+                    onPressed: () => onRespond('cannot_confirm'),
+                  ),
+                  _ResponseButton(
+                    label: 'Report as Incorrect',
+                    icon: Icons.flag_outlined,
+                    selected: myVote == 'inaccurate',
+                    disabled:
+                        isOwnReport || isSubmittingVote || myVote == 'inaccurate',
+                    activeColor: AppColors.emergencyRed,
+                    onPressed: () => onRespond('inaccurate'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: onTap,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.location_on_outlined, size: 16),
+                  label: Text(
+                    notification.hasCoordinates
+                        ? 'View on Map (${notification.latitude!.toStringAsFixed(4)}, ${notification.longitude!.toStringAsFixed(4)})'
+                        : 'View on Map',
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _CountChip extends StatelessWidget {
+  const _CountChip({
+    required this.icon,
+    required this.label,
+    required this.color,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceSubtle,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: color),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: AppColors.primaryNavy,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ResponseButton extends StatelessWidget {
+  const _ResponseButton({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.disabled,
+    required this.activeColor,
+    required this.onPressed,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final bool disabled;
+  final Color activeColor;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    if (selected) {
+      return FilledButton.icon(
+        onPressed: null,
+        style: FilledButton.styleFrom(
+          disabledBackgroundColor: activeColor.withValues(alpha: 0.16),
+          disabledForegroundColor: activeColor,
+          minimumSize: const Size(0, 34),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+        ),
+        icon: Icon(icon, size: 15),
+        label: Text(label, style: const TextStyle(fontSize: 12)),
+      );
+    }
+    return OutlinedButton.icon(
+      onPressed: disabled ? null : onPressed,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+      ),
+      icon: Icon(icon, size: 15),
+      label: Text(label, style: const TextStyle(fontSize: 12)),
     );
   }
 }
