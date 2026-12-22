@@ -276,6 +276,12 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    final binding = TestWidgetsFlutterBinding.ensureInitialized();
+    binding.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(
+      binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
+    );
   });
 
   group('Time-based Greeting & Geo Mapping Unit Checks', () {
@@ -1118,12 +1124,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final sosAction = find.text('SOS');
-        await tester.ensureVisible(sosAction);
-        await tester.tap(sosAction);
+        final detailsLink = find.text('Situation Details & Helplines');
+        await tester.ensureVisible(detailsLink);
+        await tester.tap(detailsLink);
         await tester.pumpAndSettle();
 
-        final sendSosBtn = find.widgetWithText(FilledButton, 'Send SOS');
+        final sendSosBtn = find.widgetWithText(FilledButton, 'Send SOS').last;
         await tester.ensureVisible(sendSosBtn);
         await tester.tap(sendSosBtn);
         await tester.pumpAndSettle();

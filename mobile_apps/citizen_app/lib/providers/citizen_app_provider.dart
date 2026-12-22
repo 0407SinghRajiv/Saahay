@@ -261,6 +261,8 @@ class CitizenAppProvider extends ChangeNotifier {
   String? _locationLabel;
   double? _currentLat;
   double? _currentLong;
+  DateTime? _lastGpsFixAt;
+  double? _lastGpsAccuracyMeters;
   String? _locationErrorMessage;
   bool _isRatnagiriDistrict = true;
 
@@ -305,6 +307,10 @@ class CitizenAppProvider extends ChangeNotifier {
   SafetyDisasterCategory _selectedSafetyCategory = SafetyDisasterCategory.flood;
 
   // SOS delivery state
+  static const Duration _freshGpsMaxAge = Duration(seconds: 60);
+  static const Duration _sosGpsWaitWithFallback = Duration(seconds: 4);
+  static const Duration _sosGpsWaitNoFallback = Duration(seconds: 6);
+  bool _isSendingSos = false;
   SosDeliveryStatus _sosDeliveryStatus = SosDeliveryStatus.idle;
   String? _lastSosId;
   String? _lastSosError;
@@ -531,6 +537,9 @@ class CitizenAppProvider extends ChangeNotifier {
         _isPublicMapIncidentsCached = false;
         _focusedIncidentId = null;
         _dashboardBundleSyncedAt = null;
+        _lastGpsFixAt = null;
+        _lastGpsAccuracyMeters = null;
+        _isSendingSos = false;
         _sosDeliveryStatus = SosDeliveryStatus.idle;
         _lastSosId = null;
         _lastSosError = null;
@@ -804,6 +813,8 @@ class CitizenAppProvider extends ChangeNotifier {
 
     _currentLat = result.latitude;
     _currentLong = result.longitude;
+    _lastGpsFixAt = DateTime.now();
+    _lastGpsAccuracyMeters = result.accuracyMeters;
     _recomputeShelterDistances();
     notifyListeners();
 
@@ -2280,19 +2291,50 @@ class CitizenAppProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Non-blocking health ping triggered when opening the SOS confirmation dialog
+  /// so a sleeping backend (e.g. Render free tier) starts waking up before the
+  /// citizen confirms submission.
+  void warmUpBackendForSos() {
+    if (_connectivity.isOffline) return;
+    unawaited(_connectivity.startBackgroundWakeUpProbe());
+  }
+
+  bool _hasFreshAccurateGpsFix() {
+    if (_currentLat == null || _currentLong == null || _lastGpsFixAt == null) {
+      return false;
+    }
+    if (_locationStatus != LocationStateStatus.granted) return false;
+    final age = DateTime.now().difference(_lastGpsFixAt!);
+    if (age > _freshGpsMaxAge) return false;
+    final accuracy = _lastGpsAccuracyMeters;
+    if (accuracy != null && accuracy.isFinite && accuracy > 150.0) {
+      return false;
+    }
+    return true;
+  }
+
   /// Captures verified GPS coordinates and transmits an emergency SOS distress
   /// signal to `POST /sos` with a unique `clientRequestId`.
   ///
-  /// CRITICAL RELIABILITY RULE:
+  /// Performance & reliability guarantees:
+  /// - Blocks concurrent duplicate submissions inside the provider.
+  /// - Reuses a fresh (<60s), accurate live GPS fix immediately (0ms wait)
+  ///   while refreshing location silently in the background.
+  /// - Bounds high-accuracy GPS acquisition (4s with known coords, 6s without)
+  ///   so low-end devices / poor sky visibility never stall for 12s+.
   /// - NEVER marks SOS as `sent` unless the backend confirms receipt.
-  /// - When offline or unreachable, saves the SOS payload (with GPS, timestamp,
-  ///   taluka, situation details) locally in SQLite priority-0 queue as
-  ///   [SosDeliveryStatus.queuedOffline] and prioritizes it on reconnection.
+  /// - When offline or unreachable, saves the SOS payload locally in SQLite
+  ///   priority-0 queue as [SosDeliveryStatus.queuedOffline].
   Future<bool> submitSosEmergency({
     required String emergencyType,
     required int peopleCount,
     required String notes,
   }) async {
+    if (_isSendingSos || _sosDeliveryStatus == SosDeliveryStatus.sending) {
+      return false;
+    }
+
+    _isSendingSos = true;
     _sosDeliveryStatus = SosDeliveryStatus.sending;
     _lastSosError = null;
     _lastSosId = null;
@@ -2303,32 +2345,68 @@ class CitizenAppProvider extends ChangeNotifier {
     try {
       var lat = _currentLat;
       var lng = _currentLong;
-      final locResult = await _locationService.resolveCurrentPosition(
-        requestPermissionIfNeeded: true,
-        highAccuracy: true,
-      );
-      _locationStatus = locResult.status;
-      _locationErrorMessage = locResult.errorMessage;
 
-      if (locResult.hasCoordinates) {
-        lat = locResult.latitude;
-        lng = locResult.longitude;
-        _currentLat = lat;
-        _currentLong = lng;
-        _recomputeShelterDistances();
-      } else if (lat == null || lng == null) {
-        final fallback = GeoUtils.findTaluka(_selectedTaluka);
-        if (locResult.status == LocationStateStatus.deniedForever ||
-            locResult.status == LocationStateStatus.serviceDisabled ||
-            locResult.status == LocationStateStatus.denied) {
-          _sosDeliveryStatus = SosDeliveryStatus.failed;
-          _lastSosError = locResult.errorMessage ??
-              'Location permission is required to send verified GPS coordinates with your SOS.';
-          notifyListeners();
-          return false;
+      if (_hasFreshAccurateGpsFix()) {
+        // Already have a recent, accurate GPS fix — transmit immediately and
+        // refresh location asynchronously in the background.
+        unawaited(refreshLocation(requestPermissionIfNeeded: false));
+      } else {
+        if (lat == null || lng == null) {
+          final lastKnown = await _locationService.getLastKnownPosition();
+          if (lastKnown != null && lastKnown.hasCoordinates) {
+            lat = lastKnown.latitude;
+            lng = lastKnown.longitude;
+            _currentLat = lat;
+            _currentLong = lng;
+            _recomputeShelterDistances();
+          }
         }
-        lat = fallback.lat;
-        lng = fallback.long;
+
+        final hasFallback = lat != null && lng != null;
+        final gpsBudget =
+            hasFallback ? _sosGpsWaitWithFallback : _sosGpsWaitNoFallback;
+
+        LocationFetchResult? locResult;
+        try {
+          locResult = await _locationService
+              .resolveCurrentPosition(
+                requestPermissionIfNeeded: true,
+                highAccuracy: true,
+              )
+              .timeout(gpsBudget);
+        } on TimeoutException {
+          locResult = null;
+        }
+
+        if (locResult != null) {
+          _locationStatus = locResult.status;
+          _locationErrorMessage = locResult.errorMessage;
+          if (locResult.hasCoordinates) {
+            lat = locResult.latitude;
+            lng = locResult.longitude;
+            _currentLat = lat;
+            _currentLong = lng;
+            _lastGpsFixAt = DateTime.now();
+            _lastGpsAccuracyMeters = locResult.accuracyMeters;
+            _recomputeShelterDistances();
+          } else if (!hasFallback) {
+            if (locResult.status == LocationStateStatus.deniedForever ||
+                locResult.status == LocationStateStatus.serviceDisabled ||
+                locResult.status == LocationStateStatus.denied) {
+              _sosDeliveryStatus = SosDeliveryStatus.failed;
+              _lastSosError = locResult.errorMessage ??
+                  'Location permission is required to send verified GPS coordinates with your SOS.';
+              notifyListeners();
+              return false;
+            }
+          }
+        }
+
+        if (lat == null || lng == null) {
+          final fallback = GeoUtils.findTaluka(_selectedTaluka);
+          lat = fallback.lat;
+          lng = fallback.long;
+        }
       }
 
       final contactName = _profile.fullName.trim().isNotEmpty
@@ -2469,6 +2547,8 @@ class CitizenAppProvider extends ChangeNotifier {
           : 'Unable to deliver SOS to EOC server. Please call 112 immediately.';
       notifyListeners();
       return false;
+    } finally {
+      _isSendingSos = false;
     }
   }
 

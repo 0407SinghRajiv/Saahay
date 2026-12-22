@@ -111,6 +111,12 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    final binding = TestWidgetsFlutterBinding.ensureInitialized();
+    binding.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(
+      binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
+    );
   });
 
   testWidgets('Citizen App phone layout, branding, login, and logout smoke test',
@@ -323,12 +329,12 @@ void main() {
     await tester.pumpAndSettle();
 
     // SOS quick action & confirmation dialog
-    final sosAction = find.text('SOS');
-    await tester.ensureVisible(sosAction);
-    await tester.tap(sosAction);
+    final detailsLink = find.text('Situation Details & Helplines');
+    await tester.ensureVisible(detailsLink);
+    await tester.tap(detailsLink);
     await tester.pumpAndSettle();
     expect(find.text('Emergency SOS'), findsOneWidget);
-    final sosButton = find.widgetWithText(FilledButton, 'Send SOS');
+    final sosButton = find.widgetWithText(FilledButton, 'Send SOS').last;
     await tester.ensureVisible(sosButton);
     await tester.tap(sosButton);
     await tester.pumpAndSettle();

@@ -895,7 +895,8 @@ class SahaayApiService {
   }
 
   /// Submits an emergency SOS distress beacon to `POST /sos` with optional
-  /// [clientRequestId] for backend idempotency deduplication.
+  /// [clientRequestId] for backend idempotency deduplication and a bounded
+  /// [timeout] (25s default, down from the 45s telemetry default).
   Future<Map<String, dynamic>> submitSos({
     required String taluka,
     required double lat,
@@ -907,6 +908,7 @@ class SahaayApiService {
     required String addressDescription,
     String specialNeeds = 'None',
     String? clientRequestId,
+    Duration timeout = const Duration(seconds: 25),
   }) async {
     final headers = <String, String>{};
     if (clientRequestId != null && clientRequestId.trim().isNotEmpty) {
@@ -930,6 +932,7 @@ class SahaayApiService {
           'client_request_id': clientRequestId.trim(),
       },
       extraHeaders: headers.isEmpty ? null : headers,
+      timeout: timeout,
     );
     if (data is Map<String, dynamic>) return data;
     return {'success': true};

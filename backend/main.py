@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import sys
+import threading
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -118,6 +119,7 @@ app.add_middleware(
 # Bounded idempotency cache for preventing duplicate SOS/report submissions on flaky retries
 IDEMPOTENCY_STORE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 MAX_IDEMPOTENCY_ENTRIES = 2000
+_SOS_STORE_LOCK = threading.Lock()
 
 
 def _check_idempotency(scope: str, client_request_id: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -2464,38 +2466,39 @@ def create_sos_incident(
 ):
     """Citizens submit one-tap emergency distress signal with GPS, victim count, and idempotency key."""
     dedup_key = req.client_request_id or x_idempotency_key
-    existing = _check_idempotency("sos", dedup_key)
-    if existing is not None:
-        return existing
-
     t_info = find_taluka(req.talukaId or req.taluka or "chiplun")
     taluka_name = t_info["name"] if t_info else (req.taluka or "Chiplun")
     taluka_id = t_info.get("id", taluka_name.lower()) if t_info else (req.talukaId or "chiplun").lower()
 
-    new_id = f"SOS-{len(SOS_STORE) + 1:03d}"
-    new_sos = {
-        "id": new_id,
-        "client_request_id": dedup_key,
-        "talukaId": taluka_id,
-        "taluka": taluka_name,
-        "lat": req.lat,
-        "long": req.long,
-        "victim_count": req.victim_count,
-        "water_level": req.water_level,
-        "special_needs": req.special_needs or "None",
-        "contact_name": req.contact_name or "Anonymous Citizen",
-        "contact_phone": req.contact_phone or "",
-        "address_description": req.address_description or "Flooded residential sector",
-        "priority": req.priority or "CRITICAL",
-        "status": "PENDING",
-        "assigned_team_id": None,
-        "timestamp": datetime.now().isoformat(),
-        "notes": "Incoming emergency distress signal"
-    }
-    SOS_STORE.insert(0, new_sos)
-    payload = {"success": True, "sos": new_sos, "deduplicated": False}
-    _store_idempotency("sos", dedup_key, payload)
-    return payload
+    with _SOS_STORE_LOCK:
+        existing = _check_idempotency("sos", dedup_key)
+        if existing is not None:
+            return existing
+
+        new_id = f"SOS-{len(SOS_STORE) + 1:03d}"
+        new_sos = {
+            "id": new_id,
+            "client_request_id": dedup_key,
+            "talukaId": taluka_id,
+            "taluka": taluka_name,
+            "lat": req.lat,
+            "long": req.long,
+            "victim_count": req.victim_count,
+            "water_level": req.water_level,
+            "special_needs": req.special_needs or "None",
+            "contact_name": req.contact_name or "Anonymous Citizen",
+            "contact_phone": req.contact_phone or "",
+            "address_description": req.address_description or "Flooded residential sector",
+            "priority": req.priority or "CRITICAL",
+            "status": "PENDING",
+            "assigned_team_id": None,
+            "timestamp": datetime.now().isoformat(),
+            "notes": "Incoming emergency distress signal"
+        }
+        SOS_STORE.insert(0, new_sos)
+        payload = {"success": True, "sos": new_sos, "deduplicated": False}
+        _store_idempotency("sos", dedup_key, payload)
+        return payload
 
 @app.put("/sos/{sos_id}")
 def update_sos_incident(sos_id: str, req: SOSUpdateRequest):
