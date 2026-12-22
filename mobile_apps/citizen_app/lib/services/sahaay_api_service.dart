@@ -616,6 +616,7 @@ class SahaayApiService {
     if (data is! Map<String, dynamic>) {
       throw const SahaayApiException('Unexpected district overview format.');
     }
+    final status = (data['weather_status'] ?? '').toString().toLowerCase();
     final talukasMap = (data['talukas'] as Map<String, dynamic>?) ?? const {};
     final out = <String, TalukaOverview>{};
 
@@ -632,6 +633,19 @@ class SahaayApiService {
           risk: MlFloodPrediction.fromJson(riskRaw),
         );
       }
+    }
+
+    // Backend intentionally returns HTTP 200 with `talukas: {}` and
+    // `weather_status: "unavailable"` on upstream Open-Meteo outages.
+    // Surface that as an error so callers never overwrite or cache empty data.
+    if (out.isEmpty || status == 'unavailable') {
+      final upstreamErr = data['upstream_error']?.toString().trim();
+      throw SahaayApiException(
+        (upstreamErr != null && upstreamErr.isNotEmpty)
+            ? 'District telemetry unavailable: $upstreamErr'
+            : 'District flood risk data is temporarily unavailable.',
+        isNetworkError: true,
+      );
     }
     return out;
   }

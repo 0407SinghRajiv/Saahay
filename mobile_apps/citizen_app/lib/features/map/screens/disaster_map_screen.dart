@@ -12,6 +12,7 @@ import '../../../core/utils/responsive_utils.dart';
 import '../../../models/incident_report_model.dart';
 import '../../../models/safe_zone_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../services/sahaay_api_service.dart';
 import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
 import '../../../widgets/status_badge.dart';
@@ -39,7 +40,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
       if (!mounted) return;
       final provider = context.read<CitizenAppProvider>();
       if (!provider.enableAutoInit) return;
-      if (provider.mapOverviewState == DataLoadState.idle) {
+      if (provider.shouldRefreshMapOverview) {
         provider.loadMapOverview();
       }
       if (provider.sheltersState == DataLoadState.idle) {
@@ -76,6 +77,19 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
       _showIncidentSheet(context, provider, focused);
       _lastHandledFocusId = null;
     });
+  }
+
+  TalukaOverview? _findOverview(
+    Map<String, TalukaOverview> overviews,
+    String talukaName,
+  ) {
+    final direct = overviews[talukaName];
+    if (direct != null) return direct;
+    final target = talukaName.toLowerCase();
+    for (final entry in overviews.entries) {
+      if (entry.key.toLowerCase() == target) return entry.value;
+    }
+    return null;
   }
 
   (Color color, Color soft) _riskColors(String riskLevel) {
@@ -515,16 +529,25 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                                   MarkerLayer(
                                     markers: [
                                       ...GeoUtils.talukas.map((t) {
-                                        final risk =
-                                            overviews[t.name]?.risk.riskLevel ??
-                                                'Low';
-                                        final (pinColor, _) = _riskColors(risk);
+                                        final risk = _findOverview(
+                                          overviews,
+                                          t.name,
+                                        )?.risk.riskLevel;
+                                        final (pinColor, _) = risk != null
+                                            ? _riskColors(risk)
+                                            : (
+                                                AppColors.textMuted,
+                                                AppColors.surfaceSubtle,
+                                              );
+                                        final tooltip = risk != null
+                                            ? '${t.name} ($risk Risk)'
+                                            : '${t.name} (Risk unavailable)';
                                         return Marker(
                                           point: LatLng(t.lat, t.long),
                                           width: 36,
                                           height: 36,
                                           child: Tooltip(
-                                            message: '${t.name} ($risk Risk)',
+                                            message: tooltip,
                                             child: GestureDetector(
                                               onTap: () => provider
                                                   .setSelectedTaluka(t.name),
@@ -813,7 +836,9 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                     onActionTap: () => provider.loadMapOverview(force: true),
                   ),
                   const SizedBox(height: 12),
-                  if (provider.mapOverviewState == DataLoadState.error)
+                  if (provider.mapOverviewState == DataLoadState.error ||
+                      (overviews.isEmpty &&
+                          provider.mapOverviewState != DataLoadState.loading))
                     Padding(
                       padding: const EdgeInsets.only(bottom: 12),
                       child: Card(
@@ -830,7 +855,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                               Expanded(
                                 child: Text(
                                   provider.mapOverviewError ??
-                                      'District telemetry unavailable. Tap a taluka to inspect locally.',
+                                      'District telemetry unavailable. Tap Retry to refresh risk levels.',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
                               ),
@@ -845,7 +870,7 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                       ),
                     ),
                   ...GeoUtils.talukas.map((taluka) {
-                    final overview = overviews[taluka.name];
+                    final overview = _findOverview(overviews, taluka.name);
                     final isCurrent = taluka.name.toLowerCase() ==
                         provider.selectedTaluka.toLowerCase();
                     final riskLabel = overview?.risk.riskLevel;
@@ -943,11 +968,18 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                                     backgroundColor: badgeSoft,
                                     showDot: true,
                                   )
-                                else
-                                  const Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 20,
+                                else if (provider.mapOverviewState ==
+                                    DataLoadState.loading)
+                                  const StatusBadge(
+                                    label: 'Syncing...',
                                     color: AppColors.textMuted,
+                                    backgroundColor: AppColors.surfaceSubtle,
+                                  )
+                                else
+                                  const StatusBadge(
+                                    label: 'Unavailable',
+                                    color: AppColors.textMuted,
+                                    backgroundColor: AppColors.surfaceSubtle,
                                   ),
                               ],
                             ),

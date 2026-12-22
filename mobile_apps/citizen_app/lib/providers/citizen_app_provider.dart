@@ -92,6 +92,7 @@ class CitizenAppProvider extends ChangeNotifier {
     unawaited(
       Future.wait([
         loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
+        loadMapOverview(force: true),
         loadShelters(force: true),
         loadPublicMapIncidents(force: true),
         loadNotifications(force: true),
@@ -237,6 +238,7 @@ class CitizenAppProvider extends ChangeNotifier {
   Future<void>? _inFlightDashboardBundle;
 
   static const Duration _softRefreshCooldown = Duration(seconds: 15);
+  static const Duration _mapOverviewStaleAfter = Duration(minutes: 15);
   DateTime? _lastSyncAt;
   DateTime? _alertsSyncedAt;
   DateTime? _sheltersSyncedAt;
@@ -464,6 +466,18 @@ class CitizenAppProvider extends ChangeNotifier {
   Map<String, TalukaOverview> get talukaOverviews =>
       Map.unmodifiable(_talukaOverviews);
   String? get mapOverviewError => _mapOverviewError;
+
+  /// True when district map risk levels are missing, incomplete, cached-only,
+  /// failed, or older than the backend cache TTL (15 minutes).
+  bool get shouldRefreshMapOverview {
+    if (_mapOverviewState != DataLoadState.loaded) return true;
+    if (_talukaOverviews.isEmpty) return true;
+    if (_talukaOverviews.length < GeoUtils.talukas.length) return true;
+    if (_isMapOverviewCached) return true;
+    final syncedAt = _mapOverviewSyncedAt;
+    if (syncedAt == null) return true;
+    return DateTime.now().difference(syncedAt) >= _mapOverviewStaleAfter;
+  }
 
   SafetyDisasterCategory get selectedSafetyCategory => _selectedSafetyCategory;
   SosDeliveryStatus get sosDeliveryStatus => _sosDeliveryStatus;
@@ -727,7 +741,9 @@ class CitizenAppProvider extends ChangeNotifier {
     }
 
     final cachedOverview = await _cacheService.loadMapOverview();
-    if (cachedOverview != null && _talukaOverviews.isEmpty) {
+    if (cachedOverview != null &&
+        cachedOverview.overviews.isNotEmpty &&
+        _talukaOverviews.isEmpty) {
       _talukaOverviews = cachedOverview.overviews;
       _mapOverviewState = DataLoadState.loaded;
       _mapOverviewSyncedAt = cachedOverview.syncedAt;
@@ -1032,6 +1048,7 @@ class CitizenAppProvider extends ChangeNotifier {
     try {
       await Future.wait([
         loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
+        loadMapOverview(force: true),
         loadShelters(force: true),
         loadIncidents(force: true),
         loadPublicMapIncidents(force: true),
@@ -1265,7 +1282,7 @@ class CitizenAppProvider extends ChangeNotifier {
         _mapOverviewSyncedAt != null &&
         DateTime.now().difference(_mapOverviewSyncedAt!) <
             _softRefreshCooldown &&
-        _talukaOverviews.isNotEmpty &&
+        _talukaOverviews.length >= GeoUtils.talukas.length &&
         !_isMapOverviewCached) {
       return;
     }
@@ -1278,11 +1295,26 @@ class CitizenAppProvider extends ChangeNotifier {
       notifyListeners();
 
       try {
-        _talukaOverviews = await _apiService.fetchAllTalukas();
+        final fresh = await _apiService.fetchAllTalukas(refresh: force);
+        if (fresh.isEmpty) {
+          throw const SahaayApiException(
+            'District flood risk data is temporarily unavailable.',
+            isNetworkError: true,
+          );
+        }
+
+        // Preserve any previously loaded taluka if an upstream batch response
+        // only succeeded partially, while keeping fresh values prioritized.
+        final merged = <String, TalukaOverview>{
+          ..._talukaOverviews,
+          ...fresh,
+        };
+        _talukaOverviews = merged;
         _mapOverviewState = DataLoadState.loaded;
         _mapOverviewSyncedAt = DateTime.now();
-        _isMapOverviewCached = false;
-        await _cacheService.saveMapOverview(_talukaOverviews);
+        final isIncomplete = fresh.length < GeoUtils.talukas.length;
+        _isMapOverviewCached = isIncomplete;
+        await _cacheService.saveMapOverview(merged);
         _recordGlobalSync();
       } catch (err) {
         if (_isNetworkExceptionOnly(err)) {
@@ -2841,7 +2873,7 @@ class CitizenAppProvider extends ChangeNotifier {
     _currentTabIndex = index;
     notifyListeners();
     if (index == 1) {
-      if (_mapOverviewState == DataLoadState.idle) {
+      if (shouldRefreshMapOverview) {
         loadMapOverview();
       }
       loadPublicMapIncidents();

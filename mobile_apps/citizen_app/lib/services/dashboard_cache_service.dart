@@ -348,6 +348,7 @@ class DashboardCacheService {
   }
 
   Future<void> saveMapOverview(Map<String, TalukaOverview> overviews) async {
+    if (overviews.isEmpty) return;
     try {
       final serialized = <String, dynamic>{};
       for (final entry in overviews.entries) {
@@ -393,6 +394,7 @@ class DashboardCacheService {
           );
         }
       }
+      if (out.isEmpty) return null;
       return (overviews: out, syncedAt: record.syncedAt);
     } catch (_) {
       return null;
