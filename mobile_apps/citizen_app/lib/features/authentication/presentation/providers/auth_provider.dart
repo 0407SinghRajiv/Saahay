@@ -37,6 +37,7 @@ class AuthProvider extends ChangeNotifier {
   bool _isBusy = false;
   bool _isInitializing = false;
   bool _isRefreshing = false;
+  bool _disposed = false;
   bool _rememberSession = true;
   String? _errorMessage;
   String? _infoMessage;
@@ -125,7 +126,7 @@ class AuthProvider extends ChangeNotifier {
       }
     } finally {
       _isInitializing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -170,7 +171,7 @@ class AuthProvider extends ChangeNotifier {
       }
     } finally {
       _isRefreshing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -216,13 +217,13 @@ class AuthProvider extends ChangeNotifier {
               _status = AuthStatus.authenticated;
               _errorMessage = null;
               _lastErrorType = null;
-              notifyListeners();
+              _safeNotify();
             }
           case AuthSessionEventType.networkUnavailable:
             if (_currentUser != null) {
               _status = AuthStatus.networkUnavailable;
               _lastErrorType = AuthErrorType.networkError;
-              notifyListeners();
+              _safeNotify();
             }
           case AuthSessionEventType.sessionExpired:
             if (_currentUser != null) {
@@ -231,7 +232,7 @@ class AuthProvider extends ChangeNotifier {
               _errorMessage = event.message ??
                   'Your session has expired. Please sign in again.';
               _lastErrorType = AuthErrorType.sessionExpired;
-              notifyListeners();
+              _safeNotify();
             }
           case AuthSessionEventType.signedOut:
             if (_status != AuthStatus.emailVerificationRequired) {
@@ -240,7 +241,7 @@ class AuthProvider extends ChangeNotifier {
               if (event.message != null) {
                 _errorMessage = event.message;
               }
-              notifyListeners();
+              _safeNotify();
             }
         }
       },
@@ -289,7 +290,7 @@ class AuthProvider extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -351,7 +352,7 @@ class AuthProvider extends ChangeNotifier {
       return null;
     } finally {
       _isBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -387,7 +388,7 @@ class AuthProvider extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -413,7 +414,7 @@ class AuthProvider extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -439,7 +440,7 @@ class AuthProvider extends ChangeNotifier {
       return false;
     } finally {
       _isBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -459,12 +460,19 @@ class AuthProvider extends ChangeNotifier {
       _lastErrorType = null;
       _status = AuthStatus.unauthenticated;
       _isBusy = false;
+      _safeNotify();
+    }
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
       notifyListeners();
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _authSubscription?.cancel();
     super.dispose();
   }

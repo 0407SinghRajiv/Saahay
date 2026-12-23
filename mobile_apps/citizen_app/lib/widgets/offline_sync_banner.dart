@@ -16,6 +16,7 @@ class OfflineSyncBanner extends StatelessWidget {
     required this.isSyncing,
     required this.pendingCount,
     required this.failedCount,
+    this.backendAvailability,
     this.lastSyncAt,
     this.isShowingCachedData = false,
     this.onRetrySync,
@@ -25,6 +26,7 @@ class OfflineSyncBanner extends StatelessWidget {
   final bool isSyncing;
   final int pendingCount;
   final int failedCount;
+  final BackendAvailability? backendAvailability;
   final DateTime? lastSyncAt;
   final bool isShowingCachedData;
   final VoidCallback? onRetrySync;
@@ -64,11 +66,21 @@ class OfflineSyncBanner extends StatelessWidget {
       icon = Icons.sync_problem_rounded;
       headline = '$failedCount pending item${failedCount == 1 ? '' : 's'} failed to sync';
     } else if (isReconnecting) {
-      bg = AppColors.primaryBlueSoft;
-      border = AppColors.primaryBlue.withValues(alpha: 0.3);
-      accent = AppColors.primaryBlue;
-      icon = Icons.sync_rounded;
-      headline = 'Reconnecting to SAHAAY...';
+      final isUnavailable =
+          backendAvailability == BackendAvailability.unavailable;
+      bg = isUnavailable
+          ? AppColors.surfaceSubtle
+          : AppColors.primaryBlueSoft;
+      border = isUnavailable
+          ? AppColors.border
+          : AppColors.primaryBlue.withValues(alpha: 0.3);
+      accent = isUnavailable
+          ? AppColors.textSecondary
+          : AppColors.primaryBlue;
+      icon = isUnavailable ? Icons.cloud_queue_rounded : Icons.sync_rounded;
+      headline = isUnavailable
+          ? 'Server temporarily unavailable • Cached data'
+          : 'Reconnecting to SAHAAY...';
     } else if (isSyncing) {
       bg = AppColors.primaryBlueSoft;
       border = AppColors.primaryBlue.withValues(alpha: 0.3);

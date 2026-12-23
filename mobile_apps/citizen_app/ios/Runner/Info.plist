@@ -26,6 +26,12 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>SAHAAY uses your camera to capture live photographs for incident and lost &amp; found reports.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>SAHAAY uses your location to show nearby alerts, safe zones, and geo-tag incident reports.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>SAHAAY uses your photo library when attaching images to lost &amp; found reports.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

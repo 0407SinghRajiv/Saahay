@@ -2,18 +2,23 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/camera/camera_capture_service.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../core/logging/app_logger.dart';
 import '../../../core/offline/sync_queue_models.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/utils/geo_utils.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../features/incidents/data/repositories/incident_repository.dart';
 import '../../../models/incident_report_model.dart';
 import '../../../providers/citizen_app_provider.dart';
+import '../../../services/location_service.dart';
 import '../../../services/sahaay_api_service.dart';
 import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/section_header.dart';
@@ -43,7 +48,10 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
 
   CapturedEvidencePhoto? _capturedPhoto;
   bool _capturingPhoto = false;
+  bool _acquiringGps = false;
+  bool _allowWithoutGps = false;
   bool _submitting = false;
+  int _photoOperationId = 0;
   String? _formError;
   String? _lastReferenceId;
   bool _lastQueuedOffline = false;
@@ -69,15 +77,23 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       final camera = context.read<CitizenAppProvider>().cameraService;
       final recovered = await camera.recoverLostIncidentPhoto();
       if (!mounted || recovered == null || _capturedPhoto != null) return;
+      final opId = ++_photoOperationId;
       setState(() {
         _capturedPhoto = recovered;
-        if (!recovered.isGeoVerified) {
+        _allowWithoutGps = false;
+      });
+      if (!recovered.isGeoVerified && recovered.locationWarning == null) {
+        await _acquireGpsForPhoto(recovered, opId);
+      } else if (!recovered.isGeoVerified && mounted) {
+        setState(() {
           _formError = recovered.locationWarning ??
               'Photo recovered, but GPS location was unavailable. Tap Retry GPS.';
-        }
-      });
+        });
+      }
     } catch (err) {
-      debugPrint('[ReportIncident] Lost camera recovery note: $err');
+      AppLogger.warn('CAM', 'lost_photo_recovery_failed', {
+        'errorType': err.runtimeType.toString(),
+      });
     }
   }
 
@@ -114,15 +130,19 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
 
   Future<void> _captureGeoTaggedPhoto() async {
     if (_capturingPhoto || _submitting) return;
+    final opId = ++_photoOperationId;
     setState(() {
       _capturingPhoto = true;
+      _acquiringGps = false;
+      _allowWithoutGps = false;
       _formError = null;
     });
 
     try {
       final camera = context.read<CitizenAppProvider>().cameraService;
-      final photo = await camera.captureIncidentPhoto();
-      if (!mounted) return;
+      // Step 1: Capture and validate image bytes independently of GPS.
+      final photo = await camera.captureIncidentPhotoWithoutLocation();
+      if (!mounted || opId != _photoOperationId) return;
       if (photo == null) {
         setState(() => _capturingPhoto = false);
         return;
@@ -131,29 +151,128 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       setState(() {
         _capturedPhoto = photo;
         _capturingPhoto = false;
-        if (!photo.isGeoVerified) {
-          _formError = photo.locationWarning ??
-              'Location permission denied or GPS unavailable. Photo cannot be marked geo-verified.';
-        } else if (photo.locationWarning != null) {
+        if (photo.isGeoVerified && photo.locationWarning != null) {
+          _formError = photo.locationWarning;
+        } else if (!photo.isGeoVerified && photo.locationWarning != null) {
           _formError = photo.locationWarning;
         }
       });
+
+      // Step 2: Only start background GPS tagging if the returned photo hasn't
+      // already been tagged (or explicitly failed GPS in a test fake).
+      final needsGpsLookup = !photo.isGeoVerified &&
+          photo.locationWarning == null &&
+          photo.locationStatus == null;
+      if (needsGpsLookup) {
+        await _acquireGpsForPhoto(photo, opId);
+      }
     } on CameraCaptureException catch (err) {
-      if (!mounted) return;
+      AppLogger.warn('CAM', 'incident_capture_failed', {
+        'errorType': err.runtimeType.toString(),
+      });
+      if (!mounted || opId != _photoOperationId) return;
       setState(() {
         _capturingPhoto = false;
+        _acquiringGps = false;
         _formError = err.message;
       });
-    } catch (_) {
-      if (!mounted) return;
+    } catch (err, st) {
+      AppLogger.error('CAM', 'incident_capture_unexpected', error: err, stackTrace: st);
+      if (!mounted || opId != _photoOperationId) return;
       setState(() {
         _capturingPhoto = false;
+        _acquiringGps = false;
         _formError = 'Unable to open camera right now. Check camera permissions.';
       });
     }
   }
 
-  Future<void> _submitIncident() async {
+  Future<void> _acquireGpsForPhoto(
+    CapturedEvidencePhoto photo,
+    int opId,
+  ) async {
+    if (!mounted || opId != _photoOperationId) return;
+    setState(() {
+      _acquiringGps = true;
+      _formError = null;
+    });
+
+    try {
+      final camera = context.read<CitizenAppProvider>().cameraService;
+      final updated = await camera.refreshGeoTag(photo);
+      if (!mounted || opId != _photoOperationId) return;
+      setState(() {
+        _capturedPhoto = updated;
+        _acquiringGps = false;
+        if (updated.isGeoVerified) {
+          _allowWithoutGps = false;
+          _formError = updated.locationWarning;
+        } else {
+          _formError = updated.locationWarning ??
+              'Location could not be captured automatically. You can retry GPS, pick on the map, or continue without GPS.';
+        }
+      });
+    } catch (err, st) {
+      AppLogger.error('GPS', 'incident_geotag_failed', error: err, stackTrace: st);
+      if (!mounted || opId != _photoOperationId) return;
+      setState(() {
+        _acquiringGps = false;
+        _formError =
+            'Location could not be captured automatically. Photo is preserved — retry GPS, pick on map, or continue without GPS.';
+      });
+    }
+  }
+
+  Future<void> _retryGpsForCurrentPhoto() async {
+    final current = _capturedPhoto;
+    if (current == null || _acquiringGps || _capturingPhoto || _submitting) {
+      return;
+    }
+    final opId = ++_photoOperationId;
+    await _acquireGpsForPhoto(current, opId);
+  }
+
+  Future<void> _openManualMapPicker() async {
+    final current = _capturedPhoto;
+    if (current == null || _submitting) return;
+    final provider = context.read<CitizenAppProvider>();
+    final fallbackCoord = GeoUtils.findTaluka(_taluka);
+    final initialLat = (current.hasValidCoordinates
+            ? current.latitude
+            : provider.currentLat) ??
+        fallbackCoord.lat;
+    final initialLng = (current.hasValidCoordinates
+            ? current.longitude
+            : provider.currentLong) ??
+        fallbackCoord.long;
+    final safeInitial = LatLng(
+      initialLat.isFinite ? initialLat : fallbackCoord.lat,
+      initialLng.isFinite ? initialLng : fallbackCoord.long,
+    );
+
+    final picked = await showDialog<LatLng>(
+      context: context,
+      builder: (ctx) => _ManualLocationPickerDialog(
+        initialCenter: safeInitial,
+        talukaName: _taluka,
+      ),
+    );
+    if (!mounted || picked == null) return;
+    if (!picked.latitude.isFinite || !picked.longitude.isFinite) return;
+
+    ++_photoOperationId;
+    setState(() {
+      _acquiringGps = false;
+      _allowWithoutGps = true;
+      _capturedPhoto = current.withManualLocation(
+        latitude: picked.latitude,
+        longitude: picked.longitude,
+      );
+      _formError = null;
+    });
+  }
+
+  Future<void> _submitIncident({bool bypassGeoRequirement = false}) async {
     if (_submitting) return;
     setState(() {
       _formError = null;
@@ -172,12 +291,16 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       return;
     }
 
-    if (!photo.isGeoVerified ||
-        photo.latitude == null ||
-        photo.longitude == null) {
+    final allowWithoutGeo = bypassGeoRequirement ||
+        _allowWithoutGps ||
+        photo.isManualLocation;
+    if (!allowWithoutGeo &&
+        (!photo.isGeoVerified ||
+            photo.latitude == null ||
+            photo.longitude == null)) {
       setState(() {
         _formError =
-            'Verified GPS coordinates are required with your captured photo. Please enable GPS and retake the photo.';
+            'Verified GPS coordinates are required with your captured photo. Please enable GPS and retake the photo, or continue without GPS.';
       });
       return;
     }
@@ -186,35 +309,39 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
 
     try {
       final provider = context.read<CitizenAppProvider>();
-      final duplicates = await provider.checkPotentialDuplicates(
-        category: _category,
-        lat: photo.latitude!,
-        long: photo.longitude!,
-      );
-      if (duplicates.isNotEmpty && mounted) {
-        final proceed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Similar Nearby Report Found'),
-            content: Text(
-              'A nearby "$_category" report (${duplicates.first.title}) was already filed recently. '
-              'You can confirm/update it on the Disaster Map or continue filing a new report if this is distinct or worsening.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                child: const Text('Submit Anyway'),
-              ),
-            ],
-          ),
+      final lat = photo.latitude;
+      final lng = photo.longitude;
+      if (lat != null && lng != null && photo.hasValidCoordinates) {
+        final duplicates = await provider.checkPotentialDuplicates(
+          category: _category,
+          lat: lat,
+          long: lng,
         );
-        if (proceed != true) {
-          if (mounted) setState(() => _submitting = false);
-          return;
+        if (duplicates.isNotEmpty && mounted) {
+          final proceed = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('Similar Nearby Report Found'),
+              content: Text(
+                'A nearby "$_category" report (${duplicates.first.title}) was already filed recently. '
+                'You can confirm/update it on the Disaster Map or continue filing a new report if this is distinct or worsening.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('Submit Anyway'),
+                ),
+              ],
+            ),
+          );
+          if (proceed != true) {
+            if (mounted) setState(() => _submitting = false);
+            return;
+          }
         }
       }
 
@@ -229,6 +356,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         location: _locationController.text.trim(),
         supportingInfo: _supportingInfoController.text.trim(),
         evidencePhoto: photo,
+        allowWithoutGeoVerification: allowWithoutGeo,
       );
 
       if (!mounted) return;
@@ -237,8 +365,11 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       _descriptionController.clear();
       _supportingInfoController.clear();
       final queuedOffline = created.status == 'pending_sync';
+      ++_photoOperationId;
       setState(() {
         _capturedPhoto = null;
+        _acquiringGps = false;
+        _allowWithoutGps = false;
         _submitting = false;
         _lastReferenceId = created.displayReference;
         _lastQueuedOffline = queuedOffline;
@@ -246,7 +377,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
       });
 
       final statusSnack = queuedOffline
-          ? 'Saved offline! Your geo-tagged incident & photo will auto-sync when online.'
+          ? 'Saved offline! Your incident & photo will auto-sync when online.'
           : (created.status == 'community_reported'
               ? 'Published to Citizen Map immediately (${created.displayReference}) as Unverified Community Report. Authorities alerted!'
               : 'Submitted (${created.displayReference}) for Authority review before public map display.');
@@ -267,7 +398,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         ),
       );
     } catch (err) {
-      debugPrint('[ReportIncident] Submit error: $err');
+      AppLogger.error('API', 'incident_submit_failed', error: err);
       if (!mounted) return;
       setState(() {
         _submitting = false;
@@ -351,6 +482,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                 children: [
                   OfflineSyncBanner(
                     networkStatus: provider.networkStatus,
+                    backendAvailability: provider.backendAvailability,
                     isSyncing: provider.isBackgroundSyncing,
                     pendingCount: provider.pendingSyncCount,
                     failedCount: provider.failedSyncCount,
@@ -440,26 +572,60 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                                         .withValues(alpha: 0.35),
                                   ),
                                 ),
-                                child: Row(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    const Icon(
-                                      Icons.error_outline_rounded,
-                                      color: AppColors.emergencyRed,
-                                      size: 18,
+                                    Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.error_outline_rounded,
+                                          color: AppColors.emergencyRed,
+                                          size: 18,
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Text(
+                                            _formError!,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  color: AppColors.emergencyRed,
+                                                  fontWeight: FontWeight.w500,
+                                                ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        _formError!,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: AppColors.emergencyRed,
-                                              fontWeight: FontWeight.w500,
+                                    if (_capturedPhoto != null &&
+                                        !_capturedPhoto!.isGeoVerified &&
+                                        !_acquiringGps) ...[
+                                      const SizedBox(height: 8),
+                                      Align(
+                                        alignment: Alignment.centerRight,
+                                        child: TextButton(
+                                          onPressed: _submitting
+                                              ? null
+                                              : () {
+                                                  setState(() {
+                                                    _allowWithoutGps = true;
+                                                  });
+                                                  _submitIncident(
+                                                    bypassGeoRequirement: true,
+                                                  );
+                                                },
+                                          style: TextButton.styleFrom(
+                                            minimumSize: const Size(0, 32),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
                                             ),
+                                            tapTargetSize:
+                                                MaterialTapTargetSize.shrinkWrap,
+                                          ),
+                                          child: const Text('Submit Without GPS'),
+                                        ),
                                       ),
-                                    ),
+                                    ],
                                   ],
                                 ),
                               ),
@@ -591,9 +757,28 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
                             _CameraEvidenceBox(
                               photo: _capturedPhoto,
                               capturing: _capturingPhoto,
+                              acquiringGps: _acquiringGps,
                               onCapture: _captureGeoTaggedPhoto,
-                              onClear: () =>
-                                  setState(() => _capturedPhoto = null),
+                              onRetryGps: _retryGpsForCurrentPhoto,
+                              onPickManualLocation: _openManualMapPicker,
+                              onOpenSettings: () {
+                                final status = _capturedPhoto?.locationStatus;
+                                if (status ==
+                                    LocationStateStatus.serviceDisabled) {
+                                  provider.openDeviceLocationSettings();
+                                } else {
+                                  provider.openLocationAppSettings();
+                                }
+                              },
+                              onClear: () {
+                                ++_photoOperationId;
+                                setState(() {
+                                  _capturedPhoto = null;
+                                  _acquiringGps = false;
+                                  _allowWithoutGps = false;
+                                  _formError = null;
+                                });
+                              },
                             ),
                             const SizedBox(height: 18),
                             FilledButton.icon(
@@ -727,13 +912,21 @@ class _CameraEvidenceBox extends StatelessWidget {
   const _CameraEvidenceBox({
     required this.photo,
     required this.capturing,
+    required this.acquiringGps,
     required this.onCapture,
+    required this.onRetryGps,
+    required this.onPickManualLocation,
+    required this.onOpenSettings,
     required this.onClear,
   });
 
   final CapturedEvidencePhoto? photo;
   final bool capturing;
+  final bool acquiringGps;
   final VoidCallback onCapture;
+  final VoidCallback onRetryGps;
+  final VoidCallback onPickManualLocation;
+  final VoidCallback onOpenSettings;
   final VoidCallback onClear;
 
   @override
@@ -790,6 +983,27 @@ class _CameraEvidenceBox extends StatelessWidget {
     }
 
     final current = photo!;
+    final showSettingsShortcut =
+        current.locationStatus == LocationStateStatus.deniedForever ||
+            current.locationStatus == LocationStateStatus.serviceDisabled;
+    final badgeLabel = acquiringGps
+        ? 'Acquiring GPS...'
+        : current.isGeoVerified
+            ? 'Geo-Verified Evidence'
+            : current.isManualLocation
+                ? 'Manual Map Location'
+                : 'Not Geo-Verified';
+    final badgeColor = acquiringGps
+        ? AppColors.primaryBlue
+        : current.isGeoVerified
+            ? AppColors.safeGreen
+            : AppColors.warningOrange;
+    final badgeBg = acquiringGps
+        ? AppColors.primaryBlueSoft
+        : current.isGeoVerified
+            ? AppColors.safeGreenSoft
+            : AppColors.warningOrangeSoft;
+
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -809,7 +1023,18 @@ class _CameraEvidenceBox extends StatelessWidget {
             child: Image.memory(
               current.bytes,
               height: 170,
+              cacheWidth: 960,
               fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => Container(
+                height: 170,
+                color: AppColors.surfaceSubtle,
+                alignment: Alignment.center,
+                child: const Icon(
+                  Icons.broken_image_outlined,
+                  size: 40,
+                  color: AppColors.textMuted,
+                ),
+              ),
             ),
           ),
           const SizedBox(height: 10),
@@ -819,15 +1044,9 @@ class _CameraEvidenceBox extends StatelessWidget {
             alignment: WrapAlignment.spaceBetween,
             children: [
               StatusBadge(
-                label: current.isGeoVerified
-                    ? 'Geo-Verified Evidence'
-                    : 'Not Geo-Verified',
-                color: current.isGeoVerified
-                    ? AppColors.safeGreen
-                    : AppColors.warningOrange,
-                backgroundColor: current.isGeoVerified
-                    ? AppColors.safeGreenSoft
-                    : AppColors.warningOrangeSoft,
+                label: badgeLabel,
+                color: badgeColor,
+                backgroundColor: badgeBg,
                 showDot: true,
               ),
               Text(
@@ -840,7 +1059,26 @@ class _CameraEvidenceBox extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          if (current.isGeoVerified &&
+          if (acquiringGps)
+            Row(
+              children: [
+                const SizedBox(
+                  width: 13,
+                  height: 13,
+                  child: CircularProgressIndicator(strokeWidth: 1.8),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Photo captured safely. Retrieving GPS location...',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: AppColors.primaryNavy,
+                        ),
+                  ),
+                ),
+              ],
+            )
+          else if (current.isGeoVerified &&
               current.latitude != null &&
               current.longitude != null)
             Text(
@@ -851,14 +1089,61 @@ class _CameraEvidenceBox extends StatelessWidget {
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
             )
+          else if (current.isManualLocation &&
+              current.latitude != null &&
+              current.longitude != null)
+            Text(
+              'Manual pin: ${current.latitude!.toStringAsFixed(5)}, ${current.longitude!.toStringAsFixed(5)} (not GPS-verified)',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.primaryNavy,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+            )
           else
             Text(
               current.locationWarning ??
-                  'GPS location unavailable. Enable GPS and retake photo.',
+                  'Location could not be captured automatically. Photo is preserved.',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: AppColors.emergencyRed,
                   ),
             ),
+          if (!acquiringGps && !current.isGeoVerified) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: onRetryGps,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.my_location_rounded, size: 15),
+                  label: const Text('Retry GPS'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: onPickManualLocation,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.map_outlined, size: 15),
+                  label: const Text('Pick on Map'),
+                ),
+                if (showSettingsShortcut)
+                  TextButton.icon(
+                    onPressed: onOpenSettings,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    icon: const Icon(Icons.settings_outlined, size: 15),
+                    label: const Text('Settings'),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 10),
           Row(
             children: [
@@ -879,6 +1164,143 @@ class _CameraEvidenceBox extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ManualLocationPickerDialog extends StatefulWidget {
+  const _ManualLocationPickerDialog({
+    required this.initialCenter,
+    required this.talukaName,
+  });
+
+  final LatLng initialCenter;
+  final String talukaName;
+
+  @override
+  State<_ManualLocationPickerDialog> createState() =>
+      _ManualLocationPickerDialogState();
+}
+
+class _ManualLocationPickerDialogState
+    extends State<_ManualLocationPickerDialog> {
+  final MapController _pickerMapController = MapController();
+  late LatLng _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.initialCenter;
+  }
+
+  @override
+  void dispose() {
+    _pickerMapController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      insetPadding: const EdgeInsets.all(16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Select Incident Location',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        'Tap the map to place a manual pin (${widget.talukaName})',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 300,
+            child: FlutterMap(
+              mapController: _pickerMapController,
+              options: MapOptions(
+                initialCenter: _selected,
+                initialZoom: 13.0,
+                onTap: (_, point) {
+                  if (!point.latitude.isFinite || !point.longitude.isFinite) {
+                    return;
+                  }
+                  setState(() => _selected = point);
+                },
+              ),
+              children: [
+                TileLayer(
+                  urlTemplate:
+                      'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  userAgentPackageName: 'com.sahaay.citizen',
+                ),
+                MarkerLayer(
+                  markers: [
+                    Marker(
+                      point: _selected,
+                      width: 38,
+                      height: 38,
+                      child: const Icon(
+                        Icons.location_on_rounded,
+                        color: AppColors.emergencyRed,
+                        size: 36,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Selected: ${_selected.latitude.toStringAsFixed(5)}, ${_selected.longitude.toStringAsFixed(5)}',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('Cancel'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: () => Navigator.of(context).pop(_selected),
+                      child: const Text('Use Location'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),

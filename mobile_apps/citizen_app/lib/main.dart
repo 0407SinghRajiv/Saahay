@@ -1,13 +1,16 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'app.dart';
 import 'core/config/app_config.dart';
+import 'core/logging/app_logger.dart';
 import 'core/network/secure_http_client.dart';
 import 'core/security/secure_storage_service.dart';
 import 'core/security/secure_supabase_storage.dart';
+import 'core/theme/app_colors.dart';
 import 'features/authentication/data/models/auth_session_model.dart';
 import 'features/authentication/data/models/citizen_user_model.dart';
 import 'features/authentication/data/repositories/auth_repository_impl.dart';
@@ -15,28 +18,106 @@ import 'features/authentication/data/services/supabase_auth_service.dart';
 import 'features/authentication/domain/repositories/auth_repository.dart';
 
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
+  runZonedGuarded<void>(
+    () {
+      WidgetsFlutterBinding.ensureInitialized();
+      _installGlobalErrorHandlers();
 
-  if (!AppConfig.isSupabaseConfigValid) {
-    throw StateError('Invalid SAHAAY Supabase HTTPS configuration.');
-  }
+      if (!AppConfig.isSupabaseConfigValid) {
+        throw StateError('Invalid SAHAAY Supabase HTTPS configuration.');
+      }
 
-  final secureStorage = SecureStorageService();
-  final hostPrefix = Uri.parse(AppConfig.supabaseUrl).host.split('.').first;
-  final persistKey = 'sb-$hostPrefix-auth-token';
+      final secureStorage = SecureStorageService();
+      final hostPrefix = Uri.parse(AppConfig.supabaseUrl).host.split('.').first;
+      final persistKey = 'sb-$hostPrefix-auth-token';
 
-  // Start Supabase initialization concurrently with first-frame rendering so
-  // the branded Flutter splash appears immediately without blocking main().
-  final repositoryFuture = _initializeSupabaseAndRepository(
-    secureStorage: secureStorage,
-    persistKey: persistKey,
+      // Start Supabase initialization concurrently with first-frame rendering so
+      // the branded Flutter splash appears immediately without blocking main().
+      final repositoryFuture = _initializeSupabaseAndRepository(
+        secureStorage: secureStorage,
+        persistKey: persistKey,
+      );
+
+      runApp(
+        SahaayCitizenApp(
+          authRepository: _DeferredAuthRepository(repositoryFuture),
+        ),
+      );
+    },
+    (Object error, StackTrace stackTrace) {
+      AppLogger.error(
+        'APP',
+        'unhandled_zone_exception',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    },
   );
+}
 
-  runApp(
-    SahaayCitizenApp(
-      authRepository: _DeferredAuthRepository(repositoryFuture),
-    ),
-  );
+void _installGlobalErrorHandlers() {
+  FlutterError.onError = (FlutterErrorDetails details) {
+    AppLogger.error(
+      'APP',
+      'flutter_framework_exception',
+      error: details.exception,
+      stackTrace: details.stack,
+      fields: {
+        'library': details.library ?? 'unknown',
+      },
+    );
+  };
+
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    AppLogger.error(
+      'APP',
+      'unhandled_platform_exception',
+      error: error,
+      stackTrace: stack,
+    );
+    // Keep the app alive instead of terminating or flashing a blank screen.
+    return true;
+  };
+
+  ErrorWidget.builder = (FlutterErrorDetails details) {
+    return Material(
+      color: AppColors.background,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: const [
+              Icon(
+                Icons.info_outline_rounded,
+                size: 36,
+                color: AppColors.primaryBlue,
+              ),
+              SizedBox(height: 12),
+              Text(
+                'Something went wrong displaying this section.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: AppColors.primaryNavy,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              SizedBox(height: 6),
+              Text(
+                'Please go back or try again. Your session and saved data are safe.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  };
 }
 
 Future<AuthRepository> _initializeSupabaseAndRepository({

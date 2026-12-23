@@ -60,8 +60,15 @@ class OfflineSyncEngine extends ChangeNotifier {
   String? _activeUserId;
   List<QueuedSyncOperation> _operations = const [];
   bool _isSyncing = false;
+  bool _disposed = false;
   DateTime? _lastSuccessfulSyncAt;
   Timer? _retryTimer;
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   List<QueuedSyncOperation> get operations => List.unmodifiable(_operations);
   bool get isSyncing => _isSyncing;
@@ -103,12 +110,13 @@ class OfflineSyncEngine extends ChangeNotifier {
 
   /// Binds the queue to the authenticated user and loads persisted operations.
   Future<void> bindUser(String? userId) async {
+    if (_disposed) return;
     if (userId == null || userId.trim().isEmpty) {
       _activeUserId = null;
       _operations = const [];
       _retryTimer?.cancel();
       _retryTimer = null;
-      notifyListeners();
+      _safeNotify();
       return;
     }
 
@@ -118,14 +126,16 @@ class OfflineSyncEngine extends ChangeNotifier {
   }
 
   Future<void> reloadQueue() async {
+    if (_disposed) return;
     final userId = _activeUserId;
     if (userId == null || userId.isEmpty) {
       _operations = const [];
-      notifyListeners();
+      _safeNotify();
       return;
     }
 
     final ops = await _db.listOperations(userId: userId);
+    if (_disposed) return;
     // Recover any operations left in `syncing` after a sudden crash/restart.
     final normalized = <QueuedSyncOperation>[];
     for (final op in ops) {
@@ -144,7 +154,7 @@ class OfflineSyncEngine extends ChangeNotifier {
       }
     }
     _operations = normalized;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> enqueue(QueuedSyncOperation op) async {
@@ -198,7 +208,7 @@ class OfflineSyncEngine extends ChangeNotifier {
 
   void recordSuccessfulSyncTimestamp() {
     _lastSuccessfulSyncAt = _clock();
-    notifyListeners();
+    _safeNotify();
   }
 
   void _handleReconnect() {
@@ -220,11 +230,11 @@ class OfflineSyncEngine extends ChangeNotifier {
   /// Synchronizes pending operations in priority order (SOS -> Incident -> Lost&Found).
   Future<void> syncPendingOperations({bool ignoreBackoff = false}) async {
     final userId = _activeUserId;
-    if (_isSyncing || userId == null || userId.isEmpty) return;
+    if (_disposed || _isSyncing || userId == null || userId.isEmpty) return;
     if (_connectivity.isOffline) return;
 
     _isSyncing = true;
-    notifyListeners();
+    _safeNotify();
 
     try {
       await reloadQueue();
@@ -340,7 +350,7 @@ class OfflineSyncEngine extends ChangeNotifier {
   void _scheduleRetryIfNeeded() {
     _retryTimer?.cancel();
     _retryTimer = null;
-    if (_connectivity.isOffline) return;
+    if (_disposed || _connectivity.isOffline) return;
 
     DateTime? earliest;
     final now = _clock();
@@ -361,13 +371,16 @@ class OfflineSyncEngine extends ChangeNotifier {
         : safeWait;
 
     _retryTimer = Timer(capped, () {
+      if (_disposed) return;
       unawaited(syncPendingOperations());
     });
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _retryTimer?.cancel();
+    _retryTimer = null;
     _connectivity.removeOnReconnectListener(_handleReconnect);
     super.dispose();
   }

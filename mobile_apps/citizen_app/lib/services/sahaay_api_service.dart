@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 
 import '../core/config/app_config.dart';
+import '../core/logging/app_logger.dart';
 import '../core/network/secure_http_client.dart';
 import '../core/utils/geo_utils.dart';
 import '../models/alert_model.dart';
@@ -188,14 +189,28 @@ class SahaayApiService {
             response.statusCode == 503 ||
             response.statusCode == 504;
         if (isTransientStatus && attempt < effectiveRetries) {
+          AppLogger.warn('API', 'get_retry_transient_status', {
+            'path': path,
+            'status': response.statusCode,
+            'attempt': attempt + 1,
+          });
           await _delayWithBackoff(attempt);
           continue;
         }
+        AppLogger.warn('API', 'get_http_error', {
+          'path': path,
+          'status': response.statusCode,
+        });
         throw SahaayApiException(
           'Service returned status ${response.statusCode}.',
           statusCode: response.statusCode,
         );
       } on TimeoutException {
+        AppLogger.warn('API', 'get_timeout', {
+          'path': path,
+          'attempt': attempt + 1,
+          'timeoutSec': effectiveTimeout.inSeconds,
+        });
         if (attempt < effectiveRetries) {
           await _delayWithBackoff(attempt);
           continue;
@@ -204,7 +219,12 @@ class SahaayApiService {
           'Request timed out. Check connection and retry.',
           isNetworkError: true,
         );
-      } on SocketException {
+      } on SocketException catch (err) {
+        AppLogger.warn('API', 'get_socket_error', {
+          'path': path,
+          'attempt': attempt + 1,
+          'errorType': err.runtimeType.toString(),
+        });
         if (attempt < effectiveRetries) {
           await _delayWithBackoff(attempt);
           continue;
@@ -213,7 +233,12 @@ class SahaayApiService {
           'Unable to reach SAHAAY server.',
           isNetworkError: true,
         );
-      } on http.ClientException {
+      } on http.ClientException catch (err) {
+        AppLogger.warn('API', 'get_client_error', {
+          'path': path,
+          'attempt': attempt + 1,
+          'errorType': err.runtimeType.toString(),
+        });
         if (attempt < effectiveRetries) {
           await _delayWithBackoff(attempt);
           continue;
@@ -223,6 +248,7 @@ class SahaayApiService {
           isNetworkError: true,
         );
       } on FormatException {
+        AppLogger.error('API', 'get_invalid_json', fields: {'path': path});
         throw const SahaayApiException('Received invalid data from server.');
       }
     }
@@ -263,36 +289,51 @@ class SahaayApiService {
       }
       return jsonDecode(response.body);
     } on TimeoutException {
+      AppLogger.warn('API', 'post_timeout', {'path': path});
       throw const SahaayApiException(
         'Request timed out. Check connection and retry.',
         isNetworkError: true,
       );
-    } on SocketException {
+    } on SocketException catch (err) {
+      AppLogger.warn('API', 'post_socket_error', {
+        'path': path,
+        'errorType': err.runtimeType.toString(),
+      });
       throw const SahaayApiException(
         'Unable to reach SAHAAY server.',
         isNetworkError: true,
       );
-    } on http.ClientException {
+    } on http.ClientException catch (err) {
+      AppLogger.warn('API', 'post_client_error', {
+        'path': path,
+        'errorType': err.runtimeType.toString(),
+      });
       throw const SahaayApiException(
         'Unable to connect to SAHAAY server.',
         isNetworkError: true,
       );
     } on FormatException {
+      AppLogger.error('API', 'post_invalid_json', fields: {'path': path});
       throw const SahaayApiException('Received invalid data from server.');
     }
   }
 
   /// Lightweight health check (`GET /health`) used to detect backend reachability
   /// or wake up Render without triggering heavy Open-Meteo queries.
-  Future<bool> checkHealth({Duration timeout = const Duration(seconds: 8)}) async {
+  Future<bool> checkHealth({Duration timeout = const Duration(seconds: 12)}) async {
     try {
       final data = await _getJson(
         '/health',
         timeout: timeout,
         retries: 0,
       );
-      return data is Map<String, dynamic> && data['status'] == 'online';
-    } catch (_) {
+      final online = data is Map<String, dynamic> && data['status'] == 'online';
+      AppLogger.debug('API', 'health_check_result', {'online': online});
+      return online;
+    } catch (err) {
+      AppLogger.warn('API', 'health_check_failed', {
+        'errorType': err.runtimeType.toString(),
+      });
       return false;
     }
   }
@@ -637,14 +678,18 @@ class SahaayApiService {
 
     // Backend intentionally returns HTTP 200 with `talukas: {}` and
     // `weather_status: "unavailable"` on upstream Open-Meteo outages.
-    // Surface that as an error so callers never overwrite or cache empty data.
+    // The backend itself IS online, so mark `isNetworkError: false` to avoid
+    // triggering false "Reconnecting to SAHAAY..." banners.
     if (out.isEmpty || status == 'unavailable') {
       final upstreamErr = data['upstream_error']?.toString().trim();
+      AppLogger.warn('API', 'district_upstream_unavailable', {
+        'weatherStatus': status,
+      });
       throw SahaayApiException(
         (upstreamErr != null && upstreamErr.isNotEmpty)
             ? 'District telemetry unavailable: $upstreamErr'
             : 'District flood risk data is temporarily unavailable.',
-        isNetworkError: true,
+        isNetworkError: false,
       );
     }
     return out;

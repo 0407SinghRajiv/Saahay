@@ -50,6 +50,12 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     });
   }
 
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
+  }
+
   void _checkPendingIncidentFocus(CitizenAppProvider provider) {
     final targetId = provider.focusedIncidentId;
     if (targetId == null || targetId == _lastHandledFocusId) return;
@@ -66,12 +72,11 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
     provider.clearFocusedIncident();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (focused.latitude != null && focused.longitude != null) {
+      final fLat = focused.latitude;
+      final fLng = focused.longitude;
+      if (fLat != null && fLng != null && fLat.isFinite && fLng.isFinite) {
         try {
-          _mapController.move(
-            LatLng(focused.latitude!, focused.longitude!),
-            14.5,
-          );
+          _mapController.move(LatLng(fLat, fLng), 14.5);
         } catch (_) {}
       }
       _showIncidentSheet(context, provider, focused);

@@ -54,6 +54,9 @@ class MainActivity : FlutterActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
+    private var lastReportedOnline: Boolean? = null
+
+    @Volatile
     private var cachedSecretKey: SecretKey? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -281,30 +284,46 @@ class MainActivity : FlutterActivity() {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    private fun emitConnectivityIfChanged(events: EventChannel.EventSink?, online: Boolean) {
+        if (lastReportedOnline == online) return
+        lastReportedOnline = online
+        mainHandler.post {
+            try {
+                events?.success(online)
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun registerNetworkObserver(events: EventChannel.EventSink?) {
         val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
         unregisterNetworkObserver()
+        lastReportedOnline = null
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                mainHandler.post { events?.success(true) }
+                emitConnectivityIfChanged(events, checkCurrentOnline())
             }
 
             override fun onLost(network: Network) {
-                mainHandler.post { events?.success(checkCurrentOnline()) }
+                emitConnectivityIfChanged(events, checkCurrentOnline())
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                mainHandler.post { events?.success(online) }
+                emitConnectivityIfChanged(events, online)
             }
         }
         networkCallback = cb
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        cm.registerNetworkCallback(request, cb)
-        mainHandler.post { events?.success(checkCurrentOnline()) }
+        try {
+            cm.registerNetworkCallback(request, cb)
+        } catch (_: Exception) {
+            // Avoid crashing on restricted devices or callback limits.
+            networkCallback = null
+        }
+        emitConnectivityIfChanged(events, checkCurrentOnline())
     }
 
     private fun unregisterNetworkObserver() {
@@ -314,6 +333,7 @@ class MainActivity : FlutterActivity() {
             cm?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {}
         networkCallback = null
+        lastReportedOnline = null
     }
 
     private fun saveMediaFile(userId: String, fileName: String, bytes: ByteArray): String {

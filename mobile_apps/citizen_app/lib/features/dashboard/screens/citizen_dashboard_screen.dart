@@ -302,6 +302,7 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                       ),
                       OfflineSyncBanner(
                         networkStatus: provider.networkStatus,
+                        backendAvailability: provider.backendAvailability,
                         isSyncing: provider.isBackgroundSyncing,
                         pendingCount: provider.pendingSyncCount,
                         failedCount: provider.failedSyncCount,

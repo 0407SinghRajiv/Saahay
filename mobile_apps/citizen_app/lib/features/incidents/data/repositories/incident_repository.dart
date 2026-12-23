@@ -261,6 +261,7 @@ class SupabaseIncidentRepository
     String? clientRequestId,
     bool threatToSafety = false,
     bool immediatePublicAwareness = false,
+    bool allowWithoutGeoVerification = false,
     String? existingPhotoPath,
     String? existingPhotoUrl,
   }) async {
@@ -269,22 +270,34 @@ class SupabaseIncidentRepository
     }
     final lat = evidencePhoto.latitude;
     final lng = evidencePhoto.longitude;
-    if (!evidencePhoto.isGeoVerified ||
-        lat == null ||
-        lng == null ||
-        lat.isNaN ||
-        lng.isNaN ||
-        !lat.isFinite ||
-        !lng.isFinite ||
-        (lat == 0.0 && lng == 0.0) ||
-        lat < -90.0 ||
-        lat > 90.0 ||
-        lng < -180.0 ||
-        lng > 180.0) {
+    final hasAnyCoord = lat != null || lng != null;
+    final hasValidCoords = lat != null &&
+        lng != null &&
+        !lat.isNaN &&
+        !lng.isNaN &&
+        lat.isFinite &&
+        lng.isFinite &&
+        !(lat == 0.0 && lng == 0.0) &&
+        lat >= -90.0 &&
+        lat <= 90.0 &&
+        lng >= -180.0 &&
+        lng <= 180.0;
+
+    if (!allowWithoutGeoVerification) {
+      if (!evidencePhoto.isGeoVerified || !hasValidCoords) {
+        throw StateError(
+          'Valid geo-verified GPS coordinates are required before submitting.',
+        );
+      }
+    } else if (hasAnyCoord && !hasValidCoords) {
       throw StateError(
-        'Valid geo-verified GPS coordinates are required before submitting.',
+        'Selected coordinates are invalid. Pick a valid location on the map or continue without coordinates.',
       );
     }
+
+    final resolvedLat = hasValidCoords ? lat : null;
+    final resolvedLng = hasValidCoords ? lng : null;
+    final effectiveGeoVerified = evidencePhoto.isGeoVerified && hasValidCoords;
 
     final trimmedReqId = clientRequestId?.trim();
     final incidentId = (trimmedReqId != null && _uuidRegex.hasMatch(trimmedReqId))
@@ -325,10 +338,11 @@ class SupabaseIncidentRepository
         'taluka': taluka,
         'location': location.trim(),
         'supporting_info': supportingInfo.trim(),
-        'latitude': lat,
-        'longitude': lng,
-        'location_accuracy_meters': evidencePhoto.accuracyMeters,
-        'is_geo_verified': evidencePhoto.isGeoVerified,
+        'latitude': resolvedLat,
+        'longitude': resolvedLng,
+        'location_accuracy_meters':
+            effectiveGeoVerified ? evidencePhoto.accuracyMeters : null,
+        'is_geo_verified': effectiveGeoVerified,
         'photo_path': storagePath,
         'photo_captured_at': capturedIso,
         'submitted_by': submittedBy.trim().isEmpty ? 'Citizen' : submittedBy.trim(),
@@ -372,11 +386,12 @@ class SupabaseIncidentRepository
               'incident_id': incidentId,
               'user_id': userId,
               'storage_path': storagePath,
-              'latitude': lat,
-              'longitude': lng,
-              'location_accuracy_meters': evidencePhoto.accuracyMeters,
+              'latitude': resolvedLat,
+              'longitude': resolvedLng,
+              'location_accuracy_meters':
+                  effectiveGeoVerified ? evidencePhoto.accuracyMeters : null,
               'captured_at': capturedIso,
-              'is_geo_verified': evidencePhoto.isGeoVerified,
+              'is_geo_verified': effectiveGeoVerified,
             })
             .timeout(AppConfig.requestTimeout);
       } on PostgrestException catch (pgErr) {

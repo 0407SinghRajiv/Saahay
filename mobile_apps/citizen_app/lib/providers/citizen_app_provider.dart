@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/camera/camera_capture_service.dart';
 import '../core/constants/app_constants.dart';
+import '../core/logging/app_logger.dart';
 import '../core/offline/connectivity_service.dart';
 import '../core/offline/offline_database_service.dart';
 import '../core/offline/offline_sync_engine.dart';
@@ -80,24 +81,35 @@ class CitizenAppProvider extends ChangeNotifier {
   }
 
   void _handleBackendReconnected() {
-    if (!_dashboardInitialized || !_isLoggedIn || _isInitializingDashboard) {
+    if (_disposed ||
+        !_dashboardInitialized ||
+        !_isLoggedIn ||
+        _isInitializingDashboard) {
       return;
     }
     final now = DateTime.now();
     if (_lastReconnectRefreshAt != null &&
-        now.difference(_lastReconnectRefreshAt!) < const Duration(seconds: 2)) {
+        now.difference(_lastReconnectRefreshAt!) < const Duration(seconds: 5)) {
       return;
     }
     _lastReconnectRefreshAt = now;
+    AppLogger.info('NET', 'triggering_post_reconnect_refresh');
     unawaited(
       Future.wait([
-        loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
-        loadMapOverview(force: true),
-        loadShelters(force: true),
-        loadPublicMapIncidents(force: true),
-        loadNotifications(force: true),
+        loadDashboardFeedsForTaluka(_selectedTaluka, force: true)
+            .catchError((Object _) {}),
+        loadMapOverview(force: true).catchError((Object _) {}),
+        loadShelters(force: true).catchError((Object _) {}),
+        loadPublicMapIncidents(force: true).catchError((Object _) {}),
+        loadNotifications(force: true).catchError((Object _) {}),
       ]),
     );
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   void _wireSyncHandlers() {
@@ -107,7 +119,7 @@ class CitizenAppProvider extends ChangeNotifier {
   }
 
   void _onConnectivityOrSyncChanged() {
-    notifyListeners();
+    _safeNotify();
   }
 
   void _initDefaults() {
@@ -219,6 +231,7 @@ class CitizenAppProvider extends ChangeNotifier {
   void Function()? _lostFoundUnsub;
 
   // Dashboard initialization, single-flight & cooldown guards
+  bool _disposed = false;
   bool _dashboardInitialized = false;
   bool _isInitializingDashboard = false;
   DateTime? _lastReconnectRefreshAt;
@@ -323,6 +336,8 @@ class CitizenAppProvider extends ChangeNotifier {
   ConnectivityService get connectivity => _connectivity;
   OfflineSyncEngine get syncEngine => _syncEngine;
   NetworkStatus get networkStatus => _connectivity.status;
+  BackendAvailability get backendAvailability =>
+      _connectivity.backendAvailability;
   bool get isOffline => _connectivity.isOffline;
   bool get isReconnecting => _connectivity.isReconnecting;
   bool get isBackgroundSyncing => _isBackgroundSyncing || _syncEngine.isSyncing;
@@ -689,7 +704,7 @@ class CitizenAppProvider extends ChangeNotifier {
     } finally {
       _isInitializingDashboard = false;
       _isBackgroundSyncing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -812,18 +827,28 @@ class CitizenAppProvider extends ChangeNotifier {
       _locationStatus = LocationStateStatus.loading;
     }
     _locationErrorMessage = null;
-    notifyListeners();
+    _safeNotify();
 
-    final result = await _locationService.resolveCurrentPosition(
-      requestPermissionIfNeeded: requestPermissionIfNeeded,
-    );
+    LocationFetchResult result;
+    try {
+      result = await _locationService.resolveCurrentPosition(
+        requestPermissionIfNeeded: requestPermissionIfNeeded,
+      );
+    } catch (err) {
+      AppLogger.error('GPS', 'refresh_location_failed', error: err);
+      result = const LocationFetchResult(
+        status: LocationStateStatus.error,
+        errorMessage: 'Unable to acquire GPS signal right now.',
+      );
+    }
 
+    if (_disposed) return;
     _isRefreshingLocation = false;
     _locationStatus = result.status;
     _locationErrorMessage = result.errorMessage;
 
     if (!result.hasCoordinates) {
-      notifyListeners();
+      _safeNotify();
       return;
     }
 
@@ -832,13 +857,31 @@ class CitizenAppProvider extends ChangeNotifier {
     _lastGpsFixAt = DateTime.now();
     _lastGpsAccuracyMeters = result.accuracyMeters;
     _recomputeShelterDistances();
-    notifyListeners();
+    _safeNotify();
 
-    final resolved = await _apiService.reverseGeocode(
-      result.latitude!,
-      result.longitude!,
-    );
+    ReverseGeocodeResult resolved;
+    try {
+      resolved = await _apiService.reverseGeocode(
+        result.latitude!,
+        result.longitude!,
+      );
+    } catch (err) {
+      AppLogger.warn('API', 'reverse_geocode_failed', {
+        'errorType': err.runtimeType.toString(),
+      });
+      final nearest = GeoUtils.findNearestTaluka(
+        result.latitude!,
+        result.longitude!,
+      );
+      resolved = ReverseGeocodeResult(
+        displayLabel: '${nearest.taluka.name}, Maharashtra',
+        resolvedTaluka: nearest.taluka.name,
+        distanceKm: nearest.distanceKm,
+        isRatnagiriDistrict: nearest.distanceKm <= 85.0,
+      );
+    }
 
+    if (_disposed) return;
     _locationLabel = resolved.displayLabel;
     _isRatnagiriDistrict = resolved.isRatnagiriDistrict;
     final previousTaluka = _selectedTaluka;
@@ -852,9 +895,10 @@ class CitizenAppProvider extends ChangeNotifier {
       long: _currentLong,
     );
 
-    notifyListeners();
+    _safeNotify();
 
-    if (previousTaluka.toLowerCase() != _selectedTaluka.toLowerCase()) {
+    if (!_disposed &&
+        previousTaluka.toLowerCase() != _selectedTaluka.toLowerCase()) {
       await loadDashboardFeedsForTaluka(_selectedTaluka, force: true);
     }
   }
@@ -1004,7 +1048,7 @@ class CitizenAppProvider extends ChangeNotifier {
         _applyDashboardFeedsFailure(taluka, err.toString());
       } finally {
         _inFlightDashboardBundle = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1058,7 +1102,7 @@ class CitizenAppProvider extends ChangeNotifier {
     } finally {
       _isInitializingDashboard = false;
       _isBackgroundSyncing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -1113,7 +1157,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightWeather = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1203,7 +1247,7 @@ class CitizenAppProvider extends ChangeNotifier {
       }
 
       _inFlightFlood = null;
-      notifyListeners();
+      _safeNotify();
     }();
 
     _inFlightFlood = future;
@@ -1268,7 +1312,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightAlerts = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1317,7 +1361,7 @@ class CitizenAppProvider extends ChangeNotifier {
         await _cacheService.saveMapOverview(merged);
         _recordGlobalSync();
       } catch (err) {
-        if (_isNetworkExceptionOnly(err)) {
+        if (err is SahaayApiException && err.isNetworkError) {
           _connectivity.reportNetworkFailure();
         }
         _mapOverviewError = err.toString();
@@ -1329,7 +1373,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightMapOverview = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1407,9 +1451,9 @@ class CitizenAppProvider extends ChangeNotifier {
           loadShelters(force: true);
         });
       } catch (err) {
-        if (_isNetworkExceptionOnly(err)) {
-          _connectivity.reportNetworkFailure();
-        }
+        AppLogger.warn('API', 'shelters_supabase_error', {
+          'errorType': err.runtimeType.toString(),
+        });
         _sheltersError = 'Unable to load shelters from server. Showing cached data.';
         if (_safeZones.isEmpty) {
           _sheltersState = DataLoadState.error;
@@ -1419,7 +1463,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightShelters = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1459,9 +1503,9 @@ class CitizenAppProvider extends ChangeNotifier {
           onChanged: () => loadIncidents(force: true),
         );
       } catch (err) {
-        if (_isNetworkExceptionOnly(err)) {
-          _connectivity.reportNetworkFailure();
-        }
+        AppLogger.warn('API', 'incidents_supabase_error', {
+          'errorType': err.runtimeType.toString(),
+        });
         _incidentsError = 'Unable to reach server for incident history.';
         if (_incidents.isEmpty) {
           _incidentsState = DataLoadState.error;
@@ -1471,7 +1515,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightIncidents = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -1574,11 +1618,19 @@ class CitizenAppProvider extends ChangeNotifier {
     required double long,
   }) async {
     if (_connectivity.isOffline) return const [];
-    return _apiService.checkDuplicateIncidents(
-      category: category,
-      lat: lat,
-      long: long,
-    );
+    if (!_hasValidCoordinates(lat, long)) return const [];
+    try {
+      return await _apiService.checkDuplicateIncidents(
+        category: category,
+        lat: lat,
+        long: long,
+      );
+    } catch (err) {
+      AppLogger.warn('API', 'duplicate_check_failed', {
+        'errorType': err.runtimeType.toString(),
+      });
+      return const [];
+    }
   }
 
   /// Submits or updates a citizen's community verification response
@@ -1760,6 +1812,7 @@ class CitizenAppProvider extends ChangeNotifier {
     String supportingInfo = '',
     bool threatToSafety = false,
     bool immediatePublicAwareness = false,
+    bool allowWithoutGeoVerification = false,
   }) async {
     if (_isSubmittingIncident) {
       throw StateError('An incident submission is already in progress. Please wait.');
@@ -1769,15 +1822,30 @@ class CitizenAppProvider extends ChangeNotifier {
     if (repo == null || userId == null || userId.isEmpty) {
       throw StateError('Please sign in to submit an incident report.');
     }
-    if (!evidencePhoto.isGeoVerified ||
-        !_hasValidCoordinates(evidencePhoto.latitude, evidencePhoto.longitude)) {
+    final hasValidCoords = _hasValidCoordinates(
+      evidencePhoto.latitude,
+      evidencePhoto.longitude,
+    );
+    final hasAnyCoord =
+        evidencePhoto.latitude != null || evidencePhoto.longitude != null;
+    if (!allowWithoutGeoVerification) {
+      if (!evidencePhoto.isGeoVerified || !hasValidCoords) {
+        throw StateError(
+          'Valid geo-verified camera photograph with GPS coordinates is required.',
+        );
+      }
+    } else if (hasAnyCoord && !hasValidCoords) {
       throw StateError(
-        'Valid geo-verified camera photograph with GPS coordinates is required.',
+        'Selected coordinates are invalid. Pick a valid map location or submit without coordinates.',
       );
     }
 
+    final resolvedLat = hasValidCoords ? evidencePhoto.latitude : null;
+    final resolvedLng = hasValidCoords ? evidencePhoto.longitude : null;
+    final effectiveGeoVerified = evidencePhoto.isGeoVerified && hasValidCoords;
+
     _isSubmittingIncident = true;
-    notifyListeners();
+    _safeNotify();
 
     final requestId = OfflineDatabaseService.generateRequestId('');
     final submittedBy =
@@ -1813,10 +1881,12 @@ class CitizenAppProvider extends ChangeNotifier {
                   'talukaId': taluka.toLowerCase(),
                   'location': location.trim(),
                   'supporting_info': supportingInfo.trim(),
-                  'lat': evidencePhoto.latitude,
-                  'long': evidencePhoto.longitude,
-                  'location_accuracy_meters': evidencePhoto.accuracyMeters,
-                  'is_geo_verified': evidencePhoto.isGeoVerified,
+                  'lat': resolvedLat,
+                  'long': resolvedLng,
+                  'location_accuracy_meters': effectiveGeoVerified
+                      ? evidencePhoto.accuracyMeters
+                      : null,
+                  'is_geo_verified': effectiveGeoVerified,
                   'photo_path': uploadedPhotoPath,
                   'photo_url': photoUrl,
                   'photo_captured_at': evidencePhoto.capturedAtUtc.toUtc().toIso8601String(),
@@ -1868,6 +1938,7 @@ class CitizenAppProvider extends ChangeNotifier {
                 clientRequestId: requestId,
                 threatToSafety: threatToSafety,
                 immediatePublicAwareness: immediatePublicAwareness,
+                allowWithoutGeoVerification: allowWithoutGeoVerification,
                 existingPhotoPath: uploadedPhotoPath,
                 existingPhotoUrl: photoUrl,
               );
@@ -1954,9 +2025,12 @@ class CitizenAppProvider extends ChangeNotifier {
           'supportingInfo': supportingInfo.trim(),
           'threatToSafety': threatToSafety,
           'immediatePublicAwareness': immediatePublicAwareness,
-          'latitude': evidencePhoto.latitude,
-          'longitude': evidencePhoto.longitude,
-          'accuracyMeters': evidencePhoto.accuracyMeters,
+          'latitude': resolvedLat,
+          'longitude': resolvedLng,
+          'accuracyMeters':
+              effectiveGeoVerified ? evidencePhoto.accuracyMeters : null,
+          'isGeoVerified': effectiveGeoVerified,
+          'allowWithoutGeoVerification': allowWithoutGeoVerification,
           'capturedAtUtc': evidencePhoto.capturedAtUtc.toUtc().toIso8601String(),
           'mimeType': evidencePhoto.mimeType,
           'fileName': evidencePhoto.fileName,
@@ -1977,10 +2051,11 @@ class CitizenAppProvider extends ChangeNotifier {
         locationNote: location.trim(),
         description: description.trim(),
         supportingInfo: supportingInfo.trim(),
-        latitude: evidencePhoto.latitude,
-        longitude: evidencePhoto.longitude,
-        locationAccuracyMeters: evidencePhoto.accuracyMeters,
-        isGeoVerified: true,
+        latitude: resolvedLat,
+        longitude: resolvedLng,
+        locationAccuracyMeters:
+            effectiveGeoVerified ? evidencePhoto.accuracyMeters : null,
+        isGeoVerified: effectiveGeoVerified,
         photoCapturedAt: evidencePhoto.capturedAtUtc,
         submittedBy: submittedBy,
         reportedAtLabel: 'Saved offline • Pending sync',
@@ -1991,7 +2066,7 @@ class CitizenAppProvider extends ChangeNotifier {
       );
     } finally {
       _isSubmittingIncident = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -2048,9 +2123,9 @@ class CitizenAppProvider extends ChangeNotifier {
           );
         });
       } catch (err) {
-        if (_isNetworkExceptionOnly(err)) {
-          _connectivity.reportNetworkFailure();
-        }
+        AppLogger.warn('API', 'lost_found_supabase_error', {
+          'errorType': err.runtimeType.toString(),
+        });
         _lostFoundError = 'Unable to sync Lost & Found records right now.';
         if (_lostFoundEntries.isEmpty) {
           _lostFoundState = DataLoadState.error;
@@ -2060,7 +2135,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightLostFound = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -2257,9 +2332,9 @@ class CitizenAppProvider extends ChangeNotifier {
           },
         );
       } catch (err) {
-        if (_isNetworkExceptionOnly(err)) {
-          _connectivity.reportNetworkFailure();
-        }
+        AppLogger.warn('API', 'notifications_supabase_error', {
+          'errorType': err.runtimeType.toString(),
+        });
         _notificationsError = 'Unable to refresh community notifications.';
         if (_notifications.isEmpty) {
           _notificationsState = DataLoadState.error;
@@ -2269,7 +2344,7 @@ class CitizenAppProvider extends ChangeNotifier {
         }
       } finally {
         _inFlightNotifications = null;
-        notifyListeners();
+        _safeNotify();
       }
     }();
 
@@ -2647,6 +2722,13 @@ class CitizenAppProvider extends ChangeNotifier {
         );
       }
       final p = op.payload;
+      final queuedLat = (p['latitude'] as num?)?.toDouble();
+      final queuedLng = (p['longitude'] as num?)?.toDouble();
+      final hasQueuedCoords = _hasValidCoordinates(queuedLat, queuedLng);
+      final queuedGeoVerified =
+          p['isGeoVerified'] == true && hasQueuedCoords;
+      final queuedAllowWithoutGeo = p['allowWithoutGeoVerification'] == true ||
+          !queuedGeoVerified;
       final evidence = CapturedEvidencePhoto(
         bytes: bytes,
         fileName: (p['fileName'] ?? 'incident_photo.jpg').toString(),
@@ -2655,10 +2737,12 @@ class CitizenAppProvider extends ChangeNotifier {
               (p['capturedAtUtc'] ?? '').toString(),
             ) ??
             op.createdAt.toUtc(),
-        isGeoVerified: true,
-        latitude: (p['latitude'] as num?)?.toDouble(),
-        longitude: (p['longitude'] as num?)?.toDouble(),
-        accuracyMeters: (p['accuracyMeters'] as num?)?.toDouble(),
+        isGeoVerified: queuedGeoVerified,
+        latitude: hasQueuedCoords ? queuedLat : null,
+        longitude: hasQueuedCoords ? queuedLng : null,
+        accuracyMeters: queuedGeoVerified
+            ? (p['accuracyMeters'] as num?)?.toDouble()
+            : null,
       );
 
       IncidentReport created;
@@ -2726,6 +2810,7 @@ class CitizenAppProvider extends ChangeNotifier {
               clientRequestId: op.requestId,
               threatToSafety: p['threatToSafety'] == true,
               immediatePublicAwareness: p['immediatePublicAwareness'] == true,
+              allowWithoutGeoVerification: queuedAllowWithoutGeo,
               existingPhotoPath: uploadedPhotoPath,
               existingPhotoUrl: photoUrl,
             );
@@ -2898,6 +2983,7 @@ class CitizenAppProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _clearSubscriptions();
     _connectivity.removeOnReconnectListener(_handleBackendReconnected);
     _connectivity.removeListener(_onConnectivityOrSyncChanged);
