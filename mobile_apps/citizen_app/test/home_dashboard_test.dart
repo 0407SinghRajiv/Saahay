@@ -1124,12 +1124,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final detailsLink = find.text('Situation Details & Helplines');
-        await tester.ensureVisible(detailsLink);
-        await tester.tap(detailsLink);
+        final sosAction = find.text('SOS');
+        await tester.ensureVisible(sosAction);
+        await tester.tap(sosAction);
         await tester.pumpAndSettle();
 
-        final sendSosBtn = find.widgetWithText(FilledButton, 'Send SOS').last;
+        final sendSosBtn = find.widgetWithText(FilledButton, 'Send SOS');
         await tester.ensureVisible(sendSosBtn);
         await tester.tap(sendSosBtn);
         await tester.pumpAndSettle();

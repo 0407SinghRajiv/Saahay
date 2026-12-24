@@ -270,27 +270,32 @@ void main() {
         if (!backendAwake) return http.Response('Sleeping', 503);
         return http.Response(jsonEncode({'status': 'online'}), 200);
       }
-      if (req.url.path.startsWith('/dashboard/')) {
+      if (req.url.path.startsWith('/dashboard/') ||
+          req.url.path.startsWith('/weather/')) {
         if (!backendAwake) {
           throw TimeoutException('Render cold start');
+        }
+        final weatherPayload = {
+          'taluka': 'Khed',
+          'lat': 17.72,
+          'long': 73.39,
+          'current': {
+            'temperature': 29.5,
+            'humidity': 82.0,
+            'rainfall_24h': 42.0,
+            'wind_speed': 14.0,
+            'time': '2026-12-20T07:30',
+          },
+          'forecast_72h': [],
+        };
+        if (req.url.path.startsWith('/weather/')) {
+          return http.Response(jsonEncode(weatherPayload), 200);
         }
         return http.Response(
           jsonEncode({
             'taluka': 'Khed',
             'server_time': '2026-12-20T07:30:00+05:30',
-            'weather': {
-              'taluka': 'Khed',
-              'lat': 17.72,
-              'long': 73.39,
-              'current': {
-                'temperature': 29.5,
-                'humidity': 82.0,
-                'rainfall_24h': 42.0,
-                'wind_speed': 14.0,
-                'time': '2026-12-20T07:30',
-              },
-              'forecast_72h': [],
-            },
+            'weather': weatherPayload,
             'alerts': [],
             'district_alerts': [],
           }),

@@ -329,12 +329,12 @@ void main() {
     await tester.pumpAndSettle();
 
     // SOS quick action & confirmation dialog
-    final detailsLink = find.text('Situation Details & Helplines');
-    await tester.ensureVisible(detailsLink);
-    await tester.tap(detailsLink);
+    final sosAction = find.text('SOS');
+    await tester.ensureVisible(sosAction);
+    await tester.tap(sosAction);
     await tester.pumpAndSettle();
     expect(find.text('Emergency SOS'), findsOneWidget);
-    final sosButton = find.widgetWithText(FilledButton, 'Send SOS').last;
+    final sosButton = find.widgetWithText(FilledButton, 'Send SOS');
     await tester.ensureVisible(sosButton);
     await tester.tap(sosButton);
     await tester.pumpAndSettle();

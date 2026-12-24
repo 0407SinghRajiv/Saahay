@@ -493,12 +493,12 @@ class _DisasterMapScreenState extends State<DisasterMapScreen> {
                 children: [
                   OfflineSyncBanner(
                     networkStatus: provider.networkStatus,
+                    backendAvailability: provider.backendAvailability,
                     isSyncing: provider.isBackgroundSyncing,
                     pendingCount: provider.pendingSyncCount,
                     failedCount: provider.failedSyncCount,
-                    lastSyncAt:
-                        provider.mapOverviewSyncedAt ?? provider.lastSyncAt,
-                    isShowingCachedData: provider.isMapOverviewCached,
+                    lastSyncAt: provider.mapOverviewSyncedAt,
+                    isShowingCachedData: false,
                     onRetrySync: () {
                       provider.loadMapOverview(force: true);
                       provider.loadShelters(force: true);

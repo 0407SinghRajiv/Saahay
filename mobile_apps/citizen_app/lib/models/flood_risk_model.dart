@@ -170,11 +170,14 @@ class RiverTelemetry {
       (json['last_updated'] ?? '').toString(),
     );
     final rawDischarge = json['current_peak_discharge'];
+    final rawStatus =
+        (json['current_status'] ?? 'NORMAL').toString().toUpperCase();
     final rawWarn = json['warning_threshold_m3s'];
     final rawDanger = json['danger_threshold_m3s'];
     final warnVal = _toDouble(rawWarn, fallback: 0);
     final dangerVal = _toDouble(rawDanger, fallback: 0);
-    final hasDischarge = rawDischarge != null &&
+    final hasDischarge = rawStatus != 'UNAVAILABLE' &&
+        rawDischarge != null &&
         (rawDischarge is num || double.tryParse(rawDischarge.toString()) != null);
     final hasThresholds = warnVal > 0 && dangerVal > 0;
 
@@ -184,7 +187,7 @@ class RiverTelemetry {
       description: (json['description'] ?? '').toString(),
       currentPeakDischargeM3s: _toDouble(rawDischarge),
       currentLitersPerSec: _toInt(json['current_liters_per_sec']),
-      currentStatus: (json['current_status'] ?? 'NORMAL').toString().toUpperCase(),
+      currentStatus: rawStatus,
       maxRiskLevel: (json['max_risk_level'] ?? 'NORMAL').toString().toUpperCase(),
       warningThresholdM3s: warnVal,
       dangerThresholdM3s: dangerVal,
@@ -285,6 +288,18 @@ class CombinedFloodRisk {
 
   bool get hasVerifiedRiverData =>
       riverTelemetry != null && riverTelemetry!.hasDischargeMeasurement;
+
+  /// True only when at least one genuine measurement (river discharge) or ML
+  /// risk assessment exists. False for empty `UNAVAILABLE` telemetry shells.
+  bool get hasReliableAssessment =>
+      hasVerifiedRiverData || mlPrediction != null;
+
+  /// True when observed river history points exist for Past 6 Hours or Past 7 Days.
+  bool get hasHistoryData =>
+      riverTelemetry != null &&
+      (riverTelemetry!.historical6Hours.isNotEmpty ||
+          riverTelemetry!.historical7Days.isNotEmpty ||
+          riverTelemetry!.forecast7Days.any((d) => !d.isForecast));
 
   bool get isAiPredictionOnly =>
       !hasVerifiedRiverData && mlPrediction != null;

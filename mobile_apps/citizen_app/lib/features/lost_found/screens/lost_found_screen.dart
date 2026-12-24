@@ -367,12 +367,12 @@ class _LostFoundScreenState extends State<LostFoundScreen> {
                 children: [
                   OfflineSyncBanner(
                     networkStatus: provider.networkStatus,
+                    backendAvailability: provider.backendAvailability,
                     isSyncing: provider.isBackgroundSyncing,
                     pendingCount: provider.pendingSyncCount,
                     failedCount: provider.failedSyncCount,
-                    lastSyncAt:
-                        provider.lostFoundSyncedAt ?? provider.lastSyncAt,
-                    isShowingCachedData: provider.isLostFoundCached,
+                    lastSyncAt: provider.lostFoundSyncedAt,
+                    isShowingCachedData: false,
                     onRetrySync: _refresh,
                   ),
                   SyncTimestampChip(

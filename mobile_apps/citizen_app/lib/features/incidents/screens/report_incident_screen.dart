@@ -12,10 +12,13 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/logging/app_logger.dart';
 import '../../../core/offline/sync_queue_models.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/geo_utils.dart';
 import '../../../core/utils/responsive_utils.dart';
 import '../../../features/incidents/data/repositories/incident_repository.dart';
+import '../models/incident_category_option.dart';
+import '../widgets/incident_category_grid.dart';
 import '../../../models/incident_report_model.dart';
 import '../../../providers/citizen_app_provider.dart';
 import '../../../services/location_service.dart';
@@ -37,11 +40,14 @@ class ReportIncidentScreen extends StatefulWidget {
 
 class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
   final _formKey = GlobalKey<FormState>();
+  final _scrollController = ScrollController();
   final _titleController = TextEditingController();
   final _locationController = TextEditingController();
   final _descriptionController = TextEditingController();
   final _supportingInfoController = TextEditingController();
 
+  IncidentCategoryOption? _selectedOption;
+  bool _showingDetails = false;
   String _category = SupabaseIncidentRepository.categories.first;
   String _severity = 'High';
   late String _taluka;
@@ -121,6 +127,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
 
   @override
   void dispose() {
+    _scrollController.dispose();
     _titleController.dispose();
     _locationController.dispose();
     _descriptionController.dispose();
@@ -272,6 +279,47 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
     });
   }
 
+  void _selectCategoryOption(IncidentCategoryOption option) {
+    final isSame = _selectedOption?.id == option.id;
+    setState(() {
+      _selectedOption = option;
+      if (!isSame ||
+          (option.subCategories.isNotEmpty &&
+              !option.subCategories.contains(_category))) {
+        _category = option.defaultBackendCategory;
+      } else if (option.subCategories.isEmpty) {
+        _category = option.defaultBackendCategory;
+      }
+      _formError = null;
+    });
+  }
+
+  void _resetScrollToTop() {
+    if (!_scrollController.hasClients) return;
+    _scrollController.jumpTo(0);
+  }
+
+  void _openDetailsStep() {
+    if (_selectedOption == null) return;
+    setState(() {
+      _showingDetails = true;
+      _formError = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _resetScrollToTop();
+    });
+  }
+
+  void _returnToCategorySelection() {
+    setState(() {
+      _showingDetails = false;
+      _formError = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _resetScrollToTop();
+    });
+  }
+
   Future<void> _submitIncident({bool bypassGeoRequirement = false}) async {
     if (_submitting) return;
     setState(() {
@@ -345,6 +393,9 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         }
       }
 
+      final supportingInfo =
+          _selectedOption?.formatSupportingInfo(_supportingInfoController.text) ??
+              _supportingInfoController.text.trim();
       final created = await provider.submitIncident(
         category: _category,
         title: _titleController.text.trim().isEmpty
@@ -354,7 +405,7 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
         severity: _severity,
         taluka: _taluka,
         location: _locationController.text.trim(),
-        supportingInfo: _supportingInfoController.text.trim(),
+        supportingInfo: supportingInfo,
         evidencePhoto: photo,
         allowWithoutGeoVerification: allowWithoutGeo,
       );
@@ -457,449 +508,627 @@ class _ReportIncidentScreenState extends State<ReportIncidentScreen> {
     final reports = provider.incidents;
     final pendingOps = provider.pendingIncidentOps;
 
-    return Scaffold(
-      appBar: AppBar(
-        automaticallyImplyLeading: !widget.embedded,
-        title: const Text('Report Incident'),
-        actions: [
-          IconButton(
-            tooltip: 'Refresh History',
-            onPressed: () => provider.loadIncidents(force: true),
-            icon: const Icon(Icons.refresh_rounded, size: 20),
+    return PopScope(
+      canPop: !_showingDetails,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _showingDetails && mounted) {
+          _returnToCategorySelection();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          automaticallyImplyLeading: !widget.embedded && !_showingDetails,
+          leading: _showingDetails
+              ? IconButton(
+                  tooltip: 'Change incident type',
+                  onPressed: _returnToCategorySelection,
+                  icon: const Icon(Icons.arrow_back_rounded),
+                )
+              : null,
+          title: Text(_showingDetails ? 'Incident Details' : 'Report Incident'),
+          actions: [
+            IconButton(
+              tooltip: 'Refresh History',
+              onPressed: () => provider.loadIncidents(force: true),
+              icon: const Icon(Icons.refresh_rounded, size: 20),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: RefreshIndicator(
+            onRefresh: () => provider.loadIncidents(force: true),
+            child: SingleChildScrollView(
+              controller: _scrollController,
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: ResponsiveUtils.pagePadding(context),
+              child: ResponsiveContentContainer(
+                maxWidth: 760,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    OfflineSyncBanner(
+                      networkStatus: provider.networkStatus,
+                      backendAvailability: provider.backendAvailability,
+                      isSyncing: provider.isBackgroundSyncing,
+                      pendingCount: provider.pendingSyncCount,
+                      failedCount: provider.failedSyncCount,
+                      lastSyncAt: provider.incidentsSyncedAt,
+                      isShowingCachedData: false,
+                      onRetrySync: provider.syncPendingNow,
+                    ),
+                    AnimatedSwitcher(
+                      duration: AppMotion.medium,
+                      switchInCurve: AppMotion.easeOut,
+                      switchOutCurve: AppMotion.easeOut,
+                      child: _showingDetails && _selectedOption != null
+                          ? _buildDetailsFormStep(context, provider)
+                          : _buildCategorySelectionStep(context),
+                    ),
+                    if (!_showingDetails) ...[
+                      const SizedBox(height: 24),
+                      SectionHeader(
+                        title: 'My Incident History',
+                        actionLabel:
+                            provider.incidentsState == DataLoadState.loading
+                                ? 'Syncing...'
+                                : 'Refresh',
+                        onActionTap: () => provider.loadIncidents(force: true),
+                      ),
+                      const SizedBox(height: 8),
+                      SyncTimestampChip(
+                        syncedAt: provider.incidentsSyncedAt,
+                        isCached: provider.isIncidentsCached,
+                        isSyncing:
+                            provider.incidentsState == DataLoadState.loading,
+                      ),
+                      const SizedBox(height: 4),
+                      if (pendingOps.isNotEmpty) ...[
+                        ...pendingOps.map(
+                          (op) => _PendingIncidentCard(
+                            op: op,
+                            onRetry: () =>
+                                provider.retryQueuedOperation(op.requestId),
+                            onRemove: () =>
+                                provider.removeQueuedOperation(op.requestId),
+                          ),
+                        ),
+                      ],
+                      if (provider.incidentsState == DataLoadState.loading &&
+                          reports.isEmpty &&
+                          pendingOps.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 28),
+                          child: Center(child: CircularProgressIndicator()),
+                        )
+                      else if (provider.incidentsState == DataLoadState.error &&
+                          reports.isEmpty &&
+                          pendingOps.isEmpty)
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Column(
+                              children: [
+                                Text(
+                                  provider.incidentsError ??
+                                      'Unable to load incident history.',
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 10),
+                                OutlinedButton(
+                                  onPressed: () =>
+                                      provider.loadIncidents(force: true),
+                                  child: const Text('Retry'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      else if (reports.isEmpty && pendingOps.isEmpty)
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              children: [
+                                const Icon(
+                                  Icons.assignment_outlined,
+                                  size: 28,
+                                  color: AppColors.textMuted,
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'You have not submitted any incident reports yet.',
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context).textTheme.bodyMedium,
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      else
+                        ...reports.map(
+                          (item) => _IncidentHistoryCard(
+                            item: item,
+                            onOpenPhoto: item.photoSignedUrl.isNotEmpty
+                                ? () => _showPhotoDialog(
+                                      item.photoSignedUrl,
+                                      item.title.isNotEmpty
+                                          ? item.title
+                                          : item.category,
+                                    )
+                                : null,
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCategorySelectionStep(BuildContext context) {
+    final selected = _selectedOption;
+    return KeyedSubtree(
+      key: const ValueKey('incident_category_selection_step'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Select Incident Type',
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                  color: AppColors.primaryNavy,
+                ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Choose the category that best describes the situation to continue.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 16),
+          IncidentCategoryGrid(
+            selectedId: selected?.id,
+            onSelected: _selectCategoryOption,
+          ),
+          if (selected != null) ...[
+            const SizedBox(height: 14),
+            AnimatedContainer(
+              duration: AppMotion.fast,
+              curve: AppMotion.easeOut,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: selected.isDirectEmergencyWorkflow
+                    ? AppColors.primaryBlueSoft
+                    : AppColors.surfaceSubtle,
+                borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+                border: Border.all(
+                  color: selected.isDirectEmergencyWorkflow
+                      ? AppColors.primaryBlue.withValues(alpha: 0.35)
+                      : AppColors.border,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    selected.isDirectEmergencyWorkflow
+                        ? Icons.bolt_rounded
+                        : Icons.info_outline_rounded,
+                    size: 18,
+                    color: selected.isDirectEmergencyWorkflow
+                        ? AppColors.primaryBlue
+                        : AppColors.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      selected.isDirectEmergencyWorkflow
+                          ? 'Flood and waterlogging reports publish directly to the Citizen Map and alert local authorities.'
+                          : 'This report will be submitted for authority review before appearing on the public map.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: AppColors.primaryNavy,
+                            fontWeight: FontWeight.w500,
+                          ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: selected != null ? _openDetailsStep : null,
+            icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+            label: Text(
+              selected != null ? 'Continue' : 'Select a Category to Continue',
+            ),
           ),
         ],
       ),
-      body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: () => provider.loadIncidents(force: true),
-          child: SingleChildScrollView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: ResponsiveUtils.pagePadding(context),
-            child: ResponsiveContentContainer(
-              maxWidth: 760,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  OfflineSyncBanner(
-                    networkStatus: provider.networkStatus,
-                    backendAvailability: provider.backendAvailability,
-                    isSyncing: provider.isBackgroundSyncing,
-                    pendingCount: provider.pendingSyncCount,
-                    failedCount: provider.failedSyncCount,
-                    lastSyncAt:
-                        provider.incidentsSyncedAt ?? provider.lastSyncAt,
-                    isShowingCachedData: provider.isIncidentsCached,
-                    onRetrySync: provider.syncPendingNow,
+    );
+  }
+
+  Widget _buildDetailsFormStep(
+    BuildContext context,
+    CitizenAppProvider provider,
+  ) {
+    final option = _selectedOption!;
+    final subCategories = option.subCategories;
+    final dropdownValue = subCategories.contains(_category)
+        ? _category
+        : option.defaultBackendCategory;
+
+    return KeyedSubtree(
+      key: const ValueKey('incident_details_step'),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Form(
+            key: _formKey,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'New Incident Report',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Submit ground-truth incident evidence directly to Taluka & District Authorities.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
                   ),
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Form(
-                        key: _formKey,
+                  decoration: BoxDecoration(
+                    color: AppColors.primaryBlueSoft,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusControl),
+                    border: Border.all(
+                      color: AppColors.primaryBlue.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: const BoxDecoration(
+                          color: AppColors.primaryBlue,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          option.icon,
+                          color: Colors.white,
+                          size: 19,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
                         child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'New Incident Report',
-                              style: Theme.of(context).textTheme.titleLarge,
+                              option.label,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleSmall
+                                  ?.copyWith(color: AppColors.primaryNavy),
                             ),
-                            const SizedBox(height: 4),
                             Text(
-                              'Submit ground-truth incident evidence directly to Taluka & District Authorities.',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                            if (_lastReferenceId != null) ...[
-                              const SizedBox(height: 14),
-                              Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: _lastQueuedOffline
-                                      ? AppColors.warningOrangeSoft
-                                      : AppColors.safeGreenSoft,
-                                  borderRadius: BorderRadius.circular(
-                                    AppTheme.radiusControl,
-                                  ),
-                                  border: Border.all(
-                                    color: (_lastQueuedOffline
-                                            ? AppColors.warningOrange
-                                            : AppColors.safeGreen)
-                                        .withValues(alpha: 0.35),
-                                  ),
-                                ),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      _lastQueuedOffline
-                                          ? Icons.schedule_send_rounded
-                                          : Icons.check_circle_outline_rounded,
-                                      color: _lastQueuedOffline
-                                          ? AppColors.warningOrange
-                                          : AppColors.safeGreen,
-                                      size: 20,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        _lastQueuedOffline
-                                            ? 'Saved offline ($_lastReferenceId). Photo & GPS preserved locally and queued for auto-sync.'
-                                            : (_lastSubmittedStatus == 'community_reported'
-                                                ? 'Live on Citizen Map ($_lastReferenceId) as Community Report (Unverified). Authorities have been alerted.'
-                                                : 'Report submitted ($_lastReferenceId) — awaiting Authority review before public map display.'),
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: AppColors.primaryNavy,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                            if (_formError != null) ...[
-                              const SizedBox(height: 14),
-                              Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: AppColors.emergencyRedSoft,
-                                  borderRadius: BorderRadius.circular(
-                                    AppTheme.radiusControl,
-                                  ),
-                                  border: Border.all(
-                                    color: AppColors.emergencyRed
-                                        .withValues(alpha: 0.35),
-                                  ),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        const Icon(
-                                          Icons.error_outline_rounded,
-                                          color: AppColors.emergencyRed,
-                                          size: 18,
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Expanded(
-                                          child: Text(
-                                            _formError!,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodySmall
-                                                ?.copyWith(
-                                                  color: AppColors.emergencyRed,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    if (_capturedPhoto != null &&
-                                        !_capturedPhoto!.isGeoVerified &&
-                                        !_acquiringGps) ...[
-                                      const SizedBox(height: 8),
-                                      Align(
-                                        alignment: Alignment.centerRight,
-                                        child: TextButton(
-                                          onPressed: _submitting
-                                              ? null
-                                              : () {
-                                                  setState(() {
-                                                    _allowWithoutGps = true;
-                                                  });
-                                                  _submitIncident(
-                                                    bypassGeoRequirement: true,
-                                                  );
-                                                },
-                                          style: TextButton.styleFrom(
-                                            minimumSize: const Size(0, 32),
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                            ),
-                                            tapTargetSize:
-                                                MaterialTapTargetSize.shrinkWrap,
-                                          ),
-                                          child: const Text('Submit Without GPS'),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 16),
-                            DropdownButtonFormField<String>(
-                              initialValue: _category,
-                              isExpanded: true,
-                              decoration: const InputDecoration(
-                                labelText: 'Incident Category',
-                                prefixIcon: Icon(
-                                  Icons.category_outlined,
-                                  size: 18,
-                                  color: AppColors.textMuted,
-                                ),
-                              ),
-                              items: SupabaseIncidentRepository.categories
-                                  .map(
-                                    (c) => DropdownMenuItem(
-                                      value: c,
-                                      child: Text(c),
-                                    ),
-                                  )
-                                  .toList(),
-                              onChanged: (v) {
-                                if (v != null) setState(() => _category = v);
-                              },
-                            ),
-                            const SizedBox(height: 16),
-                            DropdownButtonFormField<String>(
-                              initialValue: AppConstants.talukas.contains(_taluka)
-                                  ? _taluka
-                                  : AppConstants.talukas.first,
-                              isExpanded: true,
-                              decoration: const InputDecoration(
-                                labelText: 'Taluka',
-                                prefixIcon: Icon(
-                                  Icons.location_city_outlined,
-                                  size: 18,
-                                  color: AppColors.textMuted,
-                                ),
-                              ),
-                              items: AppConstants.talukas
-                                  .map(
-                                    (t) => DropdownMenuItem(
-                                      value: t,
-                                      child: Text(t),
-                                    ),
-                                  )
-                                  .toList(),
-                              onChanged: (v) {
-                                if (v != null) setState(() => _taluka = v);
-                              },
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: _titleController,
-                              decoration: const InputDecoration(
-                                labelText: 'Incident Title',
-                                hintText: 'e.g. Submerged bypass road near ST depot',
-                                prefixIcon: Icon(
-                                  Icons.title_rounded,
-                                  size: 18,
-                                  color: AppColors.textMuted,
-                                ),
-                              ),
-                              validator: (v) => (v == null || v.trim().isEmpty)
-                                  ? 'Enter a concise incident title'
-                                  : null,
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              'Severity Level',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: ['Low', 'Moderate', 'High', 'Critical']
-                                  .map(
-                                    (s) => ChoiceChip(
-                                      label: Text(s),
-                                      selected: _severity == s,
-                                      onSelected: (_) =>
-                                          setState(() => _severity = s),
-                                    ),
-                                  )
-                                  .toList(),
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: _locationController,
-                              decoration: const InputDecoration(
-                                labelText: 'Incident Location / Landmark',
-                                prefixIcon: Icon(
-                                  Icons.place_outlined,
-                                  size: 18,
-                                  color: AppColors.textMuted,
-                                ),
-                              ),
-                              validator: (v) => (v == null || v.trim().isEmpty)
-                                  ? 'Enter a landmark or ward'
-                                  : null,
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: _descriptionController,
-                              maxLines: 3,
-                              decoration: const InputDecoration(
-                                labelText: 'Situation Description',
-                                alignLabelWithHint: true,
-                              ),
-                              validator: (v) => (v == null || v.trim().isEmpty)
-                                  ? 'Enter a short description'
-                                  : null,
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: _supportingInfoController,
-                              maxLines: 2,
-                              decoration: const InputDecoration(
-                                labelText: 'Supporting Information (Optional)',
-                                hintText: 'Traffic impact, blocked lanes, or safety notes',
-                                alignLabelWithHint: true,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            _CameraEvidenceBox(
-                              photo: _capturedPhoto,
-                              capturing: _capturingPhoto,
-                              acquiringGps: _acquiringGps,
-                              onCapture: _captureGeoTaggedPhoto,
-                              onRetryGps: _retryGpsForCurrentPhoto,
-                              onPickManualLocation: _openManualMapPicker,
-                              onOpenSettings: () {
-                                final status = _capturedPhoto?.locationStatus;
-                                if (status ==
-                                    LocationStateStatus.serviceDisabled) {
-                                  provider.openDeviceLocationSettings();
-                                } else {
-                                  provider.openLocationAppSettings();
-                                }
-                              },
-                              onClear: () {
-                                ++_photoOperationId;
-                                setState(() {
-                                  _capturedPhoto = null;
-                                  _acquiringGps = false;
-                                  _allowWithoutGps = false;
-                                  _formError = null;
-                                });
-                              },
-                            ),
-                            const SizedBox(height: 18),
-                            FilledButton.icon(
-                              onPressed: (_submitting || provider.isSubmittingIncident)
-                                  ? null
-                                  : _submitIncident,
-                              icon: (_submitting || provider.isSubmittingIncident)
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
-                                    )
-                                  : const Icon(Icons.send_rounded, size: 18),
-                              label: Text(
-                                _submitting
-                                    ? 'Uploading & Submitting...'
-                                    : 'Submit Report',
-                              ),
+                              option.isDirectEmergencyWorkflow
+                                  ? 'Direct emergency map workflow'
+                                  : 'Authority review workflow',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(color: AppColors.textSecondary),
                             ),
                           ],
                         ),
                       ),
-                    ),
+                      TextButton(
+                        onPressed:
+                            _submitting ? null : _returnToCategorySelection,
+                        child: const Text('Change'),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 24),
-                  SectionHeader(
-                    title: 'My Incident History',
-                    actionLabel:
-                        provider.incidentsState == DataLoadState.loading
-                            ? 'Syncing...'
-                            : 'Refresh',
-                    onActionTap: () => provider.loadIncidents(force: true),
-                  ),
-                  const SizedBox(height: 8),
-                  SyncTimestampChip(
-                    syncedAt: provider.incidentsSyncedAt,
-                    isCached: provider.isIncidentsCached,
-                    isSyncing: provider.incidentsState == DataLoadState.loading,
-                  ),
-                  const SizedBox(height: 4),
-                  if (pendingOps.isNotEmpty) ...[
-                    ...pendingOps.map(
-                      (op) => _PendingIncidentCard(
-                        op: op,
-                        onRetry: () =>
-                            provider.retryQueuedOperation(op.requestId),
-                        onRemove: () =>
-                            provider.removeQueuedOperation(op.requestId),
+                ),
+                if (_lastReferenceId != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: _lastQueuedOffline
+                          ? AppColors.warningOrangeSoft
+                          : AppColors.safeGreenSoft,
+                      borderRadius: BorderRadius.circular(
+                        AppTheme.radiusControl,
+                      ),
+                      border: Border.all(
+                        color: (_lastQueuedOffline
+                                ? AppColors.warningOrange
+                                : AppColors.safeGreen)
+                            .withValues(alpha: 0.35),
                       ),
                     ),
-                  ],
-                  if (provider.incidentsState == DataLoadState.loading &&
-                      reports.isEmpty &&
-                      pendingOps.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 28),
-                      child: Center(child: CircularProgressIndicator()),
-                    )
-                  else if (provider.incidentsState == DataLoadState.error &&
-                      reports.isEmpty &&
-                      pendingOps.isEmpty)
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: Column(
-                          children: [
-                            Text(
-                              provider.incidentsError ??
-                                  'Unable to load incident history.',
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 10),
-                            OutlinedButton(
-                              onPressed: () =>
-                                  provider.loadIncidents(force: true),
-                              child: const Text('Retry'),
-                            ),
-                          ],
+                    child: Row(
+                      children: [
+                        Icon(
+                          _lastQueuedOffline
+                              ? Icons.schedule_send_rounded
+                              : Icons.check_circle_outline_rounded,
+                          color: _lastQueuedOffline
+                              ? AppColors.warningOrange
+                              : AppColors.safeGreen,
+                          size: 20,
                         ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _lastQueuedOffline
+                                ? 'Saved offline ($_lastReferenceId). Photo & GPS preserved locally and queued for auto-sync.'
+                                : (_lastSubmittedStatus == 'community_reported'
+                                    ? 'Live on Citizen Map ($_lastReferenceId) as Community Report (Unverified). Authorities have been alerted.'
+                                    : 'Report submitted ($_lastReferenceId) — awaiting Authority review before public map display.'),
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(
+                                  color: AppColors.primaryNavy,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (_formError != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppColors.emergencyRedSoft,
+                      borderRadius: BorderRadius.circular(
+                        AppTheme.radiusControl,
                       ),
-                    )
-                  else if (reports.isEmpty && pendingOps.isEmpty)
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
+                      border: Border.all(
+                        color: AppColors.emergencyRed.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
                           children: [
                             const Icon(
-                              Icons.assignment_outlined,
-                              size: 28,
-                              color: AppColors.textMuted,
+                              Icons.error_outline_rounded,
+                              color: AppColors.emergencyRed,
+                              size: 18,
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'You have not submitted any incident reports yet.',
-                              textAlign: TextAlign.center,
-                              style: Theme.of(context).textTheme.bodyMedium,
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                _formError!,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: AppColors.emergencyRed,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                              ),
                             ),
                           ],
                         ),
-                      ),
-                    )
-                  else
-                    ...reports.map(
-                      (item) => _IncidentHistoryCard(
-                        item: item,
-                        onOpenPhoto: item.photoSignedUrl.isNotEmpty
-                            ? () => _showPhotoDialog(
-                                  item.photoSignedUrl,
-                                  item.title.isNotEmpty
-                                      ? item.title
-                                      : item.category,
-                                )
-                            : null,
+                        if (_capturedPhoto != null &&
+                            !_capturedPhoto!.isGeoVerified &&
+                            !_acquiringGps) ...[
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: _submitting
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        _allowWithoutGps = true;
+                                      });
+                                      _submitIncident(
+                                        bypassGeoRequirement: true,
+                                      );
+                                    },
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(0, 32),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: const Text('Submit Without GPS'),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (subCategories.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey('subtype_${option.id.name}'),
+                    initialValue: dropdownValue,
+                    isExpanded: true,
+                    decoration: InputDecoration(
+                      labelText: option.subCategoryLabel,
+                      prefixIcon: const Icon(
+                        Icons.category_outlined,
+                        size: 18,
+                        color: AppColors.textMuted,
                       ),
                     ),
+                    items: subCategories
+                        .map(
+                          (c) => DropdownMenuItem(
+                            value: c,
+                            child: Text(c),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _category = v);
+                    },
+                  ),
                 ],
-              ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  initialValue: AppConstants.talukas.contains(_taluka)
+                      ? _taluka
+                      : AppConstants.talukas.first,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Taluka',
+                    prefixIcon: Icon(
+                      Icons.location_city_outlined,
+                      size: 18,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                  items: AppConstants.talukas
+                      .map(
+                        (t) => DropdownMenuItem(
+                          value: t,
+                          child: Text(t),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) setState(() => _taluka = v);
+                  },
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _titleController,
+                  decoration: const InputDecoration(
+                    labelText: 'Incident Title',
+                    hintText: 'e.g. Submerged bypass road near ST depot',
+                    prefixIcon: Icon(
+                      Icons.title_rounded,
+                      size: 18,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty)
+                      ? 'Enter a concise incident title'
+                      : null,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Severity Level',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: ['Low', 'Moderate', 'High', 'Critical']
+                      .map(
+                        (s) => ChoiceChip(
+                          label: Text(s),
+                          selected: _severity == s,
+                          onSelected: (_) => setState(() => _severity = s),
+                        ),
+                      )
+                      .toList(),
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _locationController,
+                  decoration: const InputDecoration(
+                    labelText: 'Incident Location / Landmark',
+                    prefixIcon: Icon(
+                      Icons.place_outlined,
+                      size: 18,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty)
+                      ? 'Enter a landmark or ward'
+                      : null,
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _descriptionController,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'Situation Description',
+                    alignLabelWithHint: true,
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty)
+                      ? 'Enter a short description'
+                      : null,
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: _supportingInfoController,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Supporting Information (Optional)',
+                    hintText: 'Traffic impact, blocked lanes, or safety notes',
+                    alignLabelWithHint: true,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _CameraEvidenceBox(
+                  photo: _capturedPhoto,
+                  capturing: _capturingPhoto,
+                  acquiringGps: _acquiringGps,
+                  onCapture: _captureGeoTaggedPhoto,
+                  onRetryGps: _retryGpsForCurrentPhoto,
+                  onPickManualLocation: _openManualMapPicker,
+                  onOpenSettings: () {
+                    final status = _capturedPhoto?.locationStatus;
+                    if (status == LocationStateStatus.serviceDisabled) {
+                      provider.openDeviceLocationSettings();
+                    } else {
+                      provider.openLocationAppSettings();
+                    }
+                  },
+                  onClear: () {
+                    ++_photoOperationId;
+                    setState(() {
+                      _capturedPhoto = null;
+                      _acquiringGps = false;
+                      _allowWithoutGps = false;
+                      _formError = null;
+                    });
+                  },
+                ),
+                const SizedBox(height: 18),
+                FilledButton.icon(
+                  onPressed: (_submitting || provider.isSubmittingIncident)
+                      ? null
+                      : _submitIncident,
+                  icon: (_submitting || provider.isSubmittingIncident)
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.send_rounded, size: 18),
+                  label: Text(
+                    _submitting ? 'Uploading & Submitting...' : 'Submit Report',
+                  ),
+                ),
+              ],
             ),
           ),
         ),

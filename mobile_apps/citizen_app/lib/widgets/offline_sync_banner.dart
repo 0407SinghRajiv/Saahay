@@ -5,10 +5,13 @@ import '../core/theme/app_colors.dart';
 import '../core/theme/app_theme.dart';
 import '../core/utils/greeting_utils.dart';
 
-/// Subtle, non-blocking connectivity, cached-data, and background-sync banner.
+/// Subtle, non-blocking connectivity & offline-queue indicator.
 ///
-/// Only renders when the app is offline, reconnecting, actively syncing,
-/// has pending/failed queued operations, or is explicitly showing cached data.
+/// Stays completely hidden during normal operation, routine background sync,
+/// and transient backend wake-up probes. Only renders when:
+/// - the device is genuinely offline,
+/// - offline SOS / incident / lost-found items are queued or failed to sync, or
+/// - the backend is confirmed unavailable after wake-up retries are exhausted.
 class OfflineSyncBanner extends StatelessWidget {
   const OfflineSyncBanner({
     super.key,
@@ -34,14 +37,17 @@ class OfflineSyncBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isOffline = networkStatus == NetworkStatus.offline;
-    final isReconnecting = networkStatus == NetworkStatus.reconnecting;
+    final isBackendUnavailable =
+        backendAvailability == BackendAvailability.unavailable;
     final hasQueue = pendingCount > 0 || failedCount > 0;
-
-    if (!isOffline &&
-        !isReconnecting &&
-        !isSyncing &&
+    final showUnavailableBanner = !isOffline &&
         !hasQueue &&
-        !isShowingCachedData) {
+        isBackendUnavailable &&
+        networkStatus == NetworkStatus.reconnecting;
+
+    // Never interrupt citizens with a global "Reconnecting to SAHAAY..." banner,
+    // routine background-sync spinners, or redundant "Showing cached data" bars.
+    if (!isOffline && !hasQueue && !showUnavailableBanner) {
       return const SizedBox.shrink();
     }
 
@@ -50,6 +56,7 @@ class OfflineSyncBanner extends StatelessWidget {
     final Color accent;
     final IconData icon;
     final String headline;
+    final bool showSpinner = isSyncing && hasQueue && !isOffline;
 
     if (isOffline) {
       bg = AppColors.warningOrangeSoft;
@@ -64,47 +71,35 @@ class OfflineSyncBanner extends StatelessWidget {
       border = AppColors.emergencyRed.withValues(alpha: 0.35);
       accent = AppColors.emergencyRed;
       icon = Icons.sync_problem_rounded;
-      headline = '$failedCount pending item${failedCount == 1 ? '' : 's'} failed to sync';
-    } else if (isReconnecting) {
-      final isUnavailable =
-          backendAvailability == BackendAvailability.unavailable;
-      bg = isUnavailable
-          ? AppColors.surfaceSubtle
-          : AppColors.primaryBlueSoft;
-      border = isUnavailable
-          ? AppColors.border
-          : AppColors.primaryBlue.withValues(alpha: 0.3);
-      accent = isUnavailable
-          ? AppColors.textSecondary
-          : AppColors.primaryBlue;
-      icon = isUnavailable ? Icons.cloud_queue_rounded : Icons.sync_rounded;
-      headline = isUnavailable
-          ? 'Server temporarily unavailable • Cached data'
-          : 'Reconnecting to SAHAAY...';
-    } else if (isSyncing) {
+      headline =
+          '$failedCount pending item${failedCount == 1 ? '' : 's'} failed to sync';
+    } else if (isSyncing && pendingCount > 0) {
       bg = AppColors.primaryBlueSoft;
       border = AppColors.primaryBlue.withValues(alpha: 0.3);
       accent = AppColors.primaryBlue;
       icon = Icons.cloud_sync_outlined;
-      headline = pendingCount > 0
-          ? 'Syncing $pendingCount pending item${pendingCount == 1 ? '' : 's'}...'
-          : 'Syncing latest updates...';
+      headline =
+          'Syncing $pendingCount pending item${pendingCount == 1 ? '' : 's'}...';
     } else if (pendingCount > 0) {
       bg = AppColors.warningOrangeSoft;
       border = AppColors.warningOrange.withValues(alpha: 0.3);
       accent = AppColors.warningOrange;
       icon = Icons.schedule_send_outlined;
-      headline = '$pendingCount offline item${pendingCount == 1 ? '' : 's'} waiting to sync';
+      headline =
+          '$pendingCount offline item${pendingCount == 1 ? '' : 's'} waiting to sync';
     } else {
       bg = AppColors.surfaceSubtle;
       border = AppColors.border;
       accent = AppColors.textSecondary;
-      icon = Icons.cached_rounded;
-      headline = 'Showing cached data';
+      icon = Icons.cloud_queue_rounded;
+      headline = 'Server temporarily unavailable • Cached data';
     }
 
-    final syncLabel = lastSyncAt != null
-        ? 'Last sync: ${formatUpdatedLabel(lastSyncAt).replaceFirst('Updated ', '')}'
+    final rawSyncLabel =
+        lastSyncAt != null ? formatUpdatedLabel(lastSyncAt) : null;
+    final syncLabel = (rawSyncLabel != null &&
+            (!showUnavailableBanner || !rawSyncLabel.contains('just now')))
+        ? 'Last sync: ${rawSyncLabel.replaceFirst('Updated ', '')}'
         : null;
 
     return Padding(
@@ -118,7 +113,7 @@ class OfflineSyncBanner extends StatelessWidget {
         ),
         child: Row(
           children: [
-            if (isSyncing)
+            if (showSpinner)
               SizedBox(
                 width: 15,
                 height: 15,
@@ -157,7 +152,7 @@ class OfflineSyncBanner extends StatelessWidget {
                 ],
               ),
             ),
-            if (onRetrySync != null && !isSyncing)
+            if (onRetrySync != null && !showSpinner)
               TextButton(
                 onPressed: onRetrySync,
                 style: TextButton.styleFrom(

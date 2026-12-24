@@ -171,10 +171,15 @@ class ConnectivityService extends ChangeNotifier {
         _notifyReconnectListeners();
         return;
       }
-      _status = NetworkStatus.reconnecting;
+      _status = NetworkStatus.online;
       _backendAvailability = BackendAvailability.waking;
       _safeNotify();
-      unawaited(probeBackendReachability(force: true));
+      unawaited(
+        startBackgroundWakeUpProbe(
+          force: true,
+          enterReconnectingOnFailure: false,
+        ),
+      );
       return;
     }
 
@@ -192,6 +197,8 @@ class ConnectivityService extends ChangeNotifier {
   void reportNetworkSuccess() {
     if (_disposed) return;
     final wasOfflineOrReconnecting = _status != NetworkStatus.online;
+    final wasBackendDown = _backendAvailability == BackendAvailability.waking ||
+        _backendAvailability == BackendAvailability.unavailable;
     final prevBackend = _backendAvailability;
     cancelWakeUpProbe();
     _consecutiveBackendFailures = 0;
@@ -199,11 +206,11 @@ class ConnectivityService extends ChangeNotifier {
     _backendAvailability = BackendAvailability.available;
     _status = NetworkStatus.online;
     if (wasOfflineOrReconnecting || prevBackend != _backendAvailability) {
-      if (wasOfflineOrReconnecting) {
+      if (wasOfflineOrReconnecting || wasBackendDown) {
         AppLogger.info('NET', 'backend_reconnected');
       }
       _safeNotify();
-      if (wasOfflineOrReconnecting) {
+      if (wasOfflineOrReconnecting || wasBackendDown) {
         _notifyReconnectListeners();
       }
     }
@@ -240,7 +247,9 @@ class ConnectivityService extends ChangeNotifier {
       final cooledDown = _lastProbeAt == null ||
           now.difference(_lastProbeAt!) >= minProbeInterval;
       if (cooledDown && _inFlightProbe == null && _reachabilityProbe != null) {
-        unawaited(startBackgroundWakeUpProbe());
+        unawaited(
+          startBackgroundWakeUpProbe(enterReconnectingOnFailure: false),
+        );
       }
       return;
     }
@@ -296,7 +305,15 @@ class ConnectivityService extends ChangeNotifier {
   /// Fires an asynchronous non-blocking health probe to wake a sleeping backend
   /// (e.g. Render free tier). Coalesces with any active probe so duplicate
   /// simultaneous `/health` requests are never issued.
-  Future<bool> startBackgroundWakeUpProbe({bool force = false}) {
+  ///
+  /// When [enterReconnectingOnFailure] is `false` (used for silent startup
+  /// warm-up probes), backend availability still updates to `waking`/`unavailable`
+  /// with bounded exponential backoff, without interrupting citizens with a
+  /// global reconnecting banner.
+  Future<bool> startBackgroundWakeUpProbe({
+    bool force = false,
+    bool enterReconnectingOnFailure = true,
+  }) {
     if (_disposed || !_deviceHasNetwork || _reachabilityProbe == null) {
       return Future<bool>.value(false);
     }
@@ -310,7 +327,9 @@ class ConnectivityService extends ChangeNotifier {
 
     _wakeUpTimer?.cancel();
     _wakeUpTimer = null;
-    return _runCoalescedProbe(enterReconnectingOnFailure: true);
+    return _runCoalescedProbe(
+      enterReconnectingOnFailure: enterReconnectingOnFailure,
+    );
   }
 
   Future<bool> _runCoalescedProbe({
@@ -369,17 +388,33 @@ class ConnectivityService extends ChangeNotifier {
           : BackendAvailability.waking;
       _status = NetworkStatus.reconnecting;
       if (!exhausted) {
-        _scheduleWakeUpRetry();
+        _scheduleWakeUpRetry(enterReconnectingOnFailure: true);
       } else {
         AppLogger.warn('NET', 'backend_wakeup_exhausted', {
           'attempts': _wakeUpAttempts,
         });
       }
       _safeNotify();
+    } else {
+      final exhausted = _wakeUpAttempts >= maxWakeUpAttempts;
+      final prevAvailability = _backendAvailability;
+      _backendAvailability = exhausted
+          ? BackendAvailability.unavailable
+          : BackendAvailability.waking;
+      if (!exhausted) {
+        _scheduleWakeUpRetry(enterReconnectingOnFailure: false);
+      } else {
+        AppLogger.warn('NET', 'silent_backend_wakeup_exhausted', {
+          'attempts': _wakeUpAttempts,
+        });
+      }
+      if (prevAvailability != _backendAvailability) {
+        _safeNotify();
+      }
     }
   }
 
-  void _scheduleWakeUpRetry() {
+  void _scheduleWakeUpRetry({bool enterReconnectingOnFailure = true}) {
     if (_disposed || !_deviceHasNetwork || _reachabilityProbe == null) return;
     if (_wakeUpTimer != null) return;
     if (_wakeUpAttempts >= maxWakeUpAttempts) {
@@ -393,13 +428,21 @@ class ConnectivityService extends ChangeNotifier {
       'attempt': _wakeUpAttempts,
       'maxAttempts': maxWakeUpAttempts,
       'delayMs': delay.inMilliseconds,
+      'silent': !enterReconnectingOnFailure,
     });
     _wakeUpTimer = Timer(delay, () {
       _wakeUpTimer = null;
-      if (_disposed || !_deviceHasNetwork || _status == NetworkStatus.online) {
+      if (_disposed ||
+          !_deviceHasNetwork ||
+          _backendAvailability == BackendAvailability.available) {
         return;
       }
-      unawaited(startBackgroundWakeUpProbe(force: true));
+      unawaited(
+        startBackgroundWakeUpProbe(
+          force: true,
+          enterReconnectingOnFailure: enterReconnectingOnFailure,
+        ),
+      );
     });
   }
 

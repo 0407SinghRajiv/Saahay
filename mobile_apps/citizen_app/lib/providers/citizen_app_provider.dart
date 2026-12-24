@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -24,6 +25,7 @@ import '../models/citizen_profile_model.dart';
 import '../models/flood_risk_model.dart';
 import '../models/incident_report_model.dart';
 import '../models/lost_found_model.dart';
+import '../models/module_sync_state.dart';
 import '../models/safe_zone_model.dart';
 import '../models/safety_tip_model.dart';
 import '../models/weather_model.dart';
@@ -80,11 +82,12 @@ class CitizenAppProvider extends ChangeNotifier {
     _initDefaults();
   }
 
-  void _handleBackendReconnected() {
-    if (_disposed ||
-        !_dashboardInitialized ||
-        !_isLoggedIn ||
-        _isInitializingDashboard) {
+  void _handleBackendReconnected({bool onlyRecoverable = false}) {
+    if (_disposed || !_dashboardInitialized || !_isLoggedIn) {
+      return;
+    }
+    if (_isInitializingDashboard) {
+      _pendingReconnectRefresh = true;
       return;
     }
     final now = DateTime.now();
@@ -92,18 +95,39 @@ class CitizenAppProvider extends ChangeNotifier {
         now.difference(_lastReconnectRefreshAt!) < const Duration(seconds: 5)) {
       return;
     }
+    final shouldRefreshWeather = !onlyRecoverable ||
+        _weatherModuleState.isCached ||
+        (_weatherModuleState.isFailed && _lastWeatherErrorWasNetwork);
+    final shouldRefreshFlood = !onlyRecoverable ||
+        _floodRiskModuleState.isCached ||
+        _riverDischargeModuleState.isCached ||
+        (_floodRiskModuleState.isFailed && _lastFloodErrorWasNetwork);
+    final shouldRefreshAlerts = !onlyRecoverable ||
+        _alertsModuleState.isCached ||
+        (_alertsModuleState.isFailed && _lastAlertsErrorWasNetwork);
+
+    if (!shouldRefreshWeather && !shouldRefreshFlood && !shouldRefreshAlerts) {
+      return;
+    }
+
     _lastReconnectRefreshAt = now;
+    _cancelAllModuleRetries();
     AppLogger.info('NET', 'triggering_post_reconnect_refresh');
-    unawaited(
-      Future.wait([
-        loadDashboardFeedsForTaluka(_selectedTaluka, force: true)
-            .catchError((Object _) {}),
-        loadMapOverview(force: true).catchError((Object _) {}),
-        loadShelters(force: true).catchError((Object _) {}),
-        loadPublicMapIncidents(force: true).catchError((Object _) {}),
-        loadNotifications(force: true).catchError((Object _) {}),
-      ]),
-    );
+    if (shouldRefreshWeather) {
+      unawaited(loadWeather(_selectedTaluka, force: true));
+    }
+    if (shouldRefreshFlood) {
+      unawaited(loadFloodRisk(_selectedTaluka, force: true));
+    }
+    if (shouldRefreshAlerts) {
+      unawaited(loadAlerts(_selectedTaluka, force: true));
+    }
+    if (!onlyRecoverable) {
+      unawaited(loadMapOverview(force: true));
+      unawaited(loadShelters(force: true));
+      unawaited(loadPublicMapIncidents(force: true));
+      unawaited(loadNotifications(force: true));
+    }
   }
 
   void _safeNotify() {
@@ -234,6 +258,10 @@ class CitizenAppProvider extends ChangeNotifier {
   bool _disposed = false;
   bool _dashboardInitialized = false;
   bool _isInitializingDashboard = false;
+  bool _pendingReconnectRefresh = false;
+  bool _lastWeatherErrorWasNetwork = false;
+  bool _lastFloodErrorWasNetwork = false;
+  bool _lastAlertsErrorWasNetwork = false;
   DateTime? _lastReconnectRefreshAt;
   bool _hasAttemptedLocation = false;
   bool _isBackgroundSyncing = false;
@@ -252,7 +280,19 @@ class CitizenAppProvider extends ChangeNotifier {
 
   static const Duration _softRefreshCooldown = Duration(seconds: 15);
   static const Duration _mapOverviewStaleAfter = Duration(minutes: 15);
+  static const Duration _resumeStaleAfter = Duration(minutes: 5);
+  static const Duration _moduleRetryBaseDelay = Duration(seconds: 5);
+  static const Duration _moduleRetryMaxDelay = Duration(seconds: 60);
+  static const int _maxModuleRetries = 4;
+
+  final Map<String, Timer> _moduleRetryTimers = <String, Timer>{};
+  final Map<String, int> _moduleRetryAttempts = <String, int>{};
+
   DateTime? _lastSyncAt;
+  DateTime? _weatherSyncedAt;
+  DateTime? _riverDischargeSyncedAt;
+  DateTime? _floodRiskSyncedAt;
+  DateTime? _riverHistorySyncedAt;
   DateTime? _alertsSyncedAt;
   DateTime? _sheltersSyncedAt;
   DateTime? _incidentsSyncedAt;
@@ -261,6 +301,9 @@ class CitizenAppProvider extends ChangeNotifier {
   DateTime? _lostFoundSyncedAt;
   DateTime? _mapOverviewSyncedAt;
 
+  bool _isRiverDischargeCached = false;
+  bool _isFloodRiskCached = false;
+  bool _isRiverHistoryCached = false;
   bool _isAlertsCached = false;
   bool _isSheltersCached = false;
   bool _isIncidentsCached = false;
@@ -269,6 +312,18 @@ class CitizenAppProvider extends ChangeNotifier {
   bool _isLostFoundCached = false;
   bool _isMapOverviewCached = false;
   DateTime? _dashboardBundleSyncedAt;
+
+  // Independent module sync states (6 citizen-facing modules)
+  ModuleSyncState _weatherModuleState = const ModuleSyncState.initial();
+  ModuleSyncState _riverDischargeModuleState = const ModuleSyncState.initial();
+  ModuleSyncState _floodRiskModuleState = const ModuleSyncState.initial();
+  ModuleSyncState _riverHistoryModuleState = const ModuleSyncState.initial();
+  ModuleSyncState _alertsModuleState = const ModuleSyncState.initial();
+  ModuleSyncState _emergencyInfoModuleState = const ModuleSyncState.initial();
+
+  // River history independent state
+  DataLoadState _riverHistoryState = DataLoadState.idle;
+  String? _riverHistoryError;
 
   // Location state
   LocationStateStatus _locationStatus = LocationStateStatus.initial;
@@ -343,17 +398,51 @@ class CitizenAppProvider extends ChangeNotifier {
   bool get isBackgroundSyncing => _isBackgroundSyncing || _syncEngine.isSyncing;
   bool get isSubmittingIncident => _isSubmittingIncident;
   DateTime? get lastSyncAt => _lastSyncAt ?? _syncEngine.lastSuccessfulSyncAt;
+  DateTime? get weatherSyncedAt => _weatherSyncedAt;
+  DateTime? get riverDischargeSyncedAt => _riverDischargeSyncedAt;
+  DateTime? get floodRiskSyncedAt => _floodRiskSyncedAt;
+  DateTime? get riverHistorySyncedAt => _riverHistorySyncedAt;
   DateTime? get alertsSyncedAt => _alertsSyncedAt;
   DateTime? get sheltersSyncedAt => _sheltersSyncedAt;
   DateTime? get incidentsSyncedAt => _incidentsSyncedAt;
   DateTime? get lostFoundSyncedAt => _lostFoundSyncedAt;
   DateTime? get mapOverviewSyncedAt => _mapOverviewSyncedAt;
+  bool get isRiverDischargeCached => _isRiverDischargeCached;
+  bool get isFloodRiskCached => _isFloodRiskCached;
+  bool get isRiverHistoryCached => _isRiverHistoryCached;
   bool get isAlertsCached => _isAlertsCached;
   bool get isSheltersCached => _isSheltersCached;
   bool get isIncidentsCached => _isIncidentsCached;
   bool get isPublicMapIncidentsCached => _isPublicMapIncidentsCached;
   bool get isNotificationsCached => _isNotificationsCached;
   DateTime? get notificationsSyncedAt => _notificationsSyncedAt;
+  DataLoadState get riverHistoryState => _riverHistoryState;
+  String? get riverHistoryError => _riverHistoryError;
+
+  ModuleSyncState get weatherModuleState => _weatherModuleState;
+  ModuleSyncState get riverDischargeModuleState => _riverDischargeModuleState;
+  ModuleSyncState get floodRiskModuleState => _floodRiskModuleState;
+  ModuleSyncState get riverHistoryModuleState => _riverHistoryModuleState;
+  ModuleSyncState get alertsModuleState => _alertsModuleState;
+  ModuleSyncState get emergencyInfoModuleState => _emergencyInfoModuleState;
+
+  /// Latest genuine timestamp across monitoring modules (weather, discharge,
+  /// flood risk, alerts). Never fabricated and never overwritten by unrelated
+  /// Supabase calls.
+  DateTime? get dashboardLastSyncAt {
+    final candidates = <DateTime>[
+      if (_weatherSyncedAt != null && !(_weather?.isCached ?? true))
+        _weatherSyncedAt!,
+      if (_riverDischargeSyncedAt != null && !_isRiverDischargeCached)
+        _riverDischargeSyncedAt!,
+      if (_floodRiskSyncedAt != null && !_isFloodRiskCached)
+        _floodRiskSyncedAt!,
+      if (_alertsSyncedAt != null && !_isAlertsCached) _alertsSyncedAt!,
+    ];
+    if (candidates.isEmpty) return null;
+    candidates.sort((a, b) => b.compareTo(a));
+    return candidates.first;
+  }
   DataLoadState get notificationsState => _notificationsState;
   String? get notificationsError => _notificationsError;
   List<CitizenNotification> get notifications =>
@@ -535,6 +624,7 @@ class CitizenAppProvider extends ChangeNotifier {
       final prevUserId = _syncedUserId;
       if (_isLoggedIn || prevUserId != null) {
         _clearSubscriptions();
+        _cancelAllModuleRetries();
         if (prevUserId != null && prevUserId.isNotEmpty) {
           unawaited(_cacheService.clearUserCache(prevUserId));
         }
@@ -621,22 +711,19 @@ class CitizenAppProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// One-time initialization of location, immediate local cache hydration,
-  /// and background sync.
+  /// One-time initialization of instant local cache hydration followed by
+  /// non-blocking, independent background synchronization.
   Future<void> initializeDashboard() async {
     if (!enableAutoInit || _dashboardInitialized) return;
     _dashboardInitialized = true;
     _isInitializingDashboard = true;
-    _isBackgroundSyncing = true;
     notifyListeners();
 
     try {
       unawaited(_connectivity.start());
       unawaited(_cacheService.pruneExpired());
-      if (_syncedUserId != null && _syncedUserId!.isNotEmpty) {
-        await _syncEngine.bindUser(_syncedUserId);
-      }
 
+      // Step 1: Restore last selected location and custom server URL quickly.
       final customServerUrl = await _cacheService.loadCustomApiUrl();
       if (customServerUrl != null && customServerUrl.isNotEmpty) {
         _apiService.setBaseUrl(customServerUrl);
@@ -662,9 +749,53 @@ class CitizenAppProvider extends ChangeNotifier {
         restoredAnyLocation = true;
       }
 
-      if (_currentLat == null || _currentLong == null) {
+      // Step 2: Hydrate all locally cached modules immediately before any GPS
+      // query or network call so the home screen renders instantaneously.
+      await _hydrateAllCaches(_selectedTaluka);
+
+      if (_syncedUserId != null && _syncedUserId!.isNotEmpty) {
+        await _syncEngine.bindUser(_syncedUserId);
+      }
+
+      // Step 3: Silent non-blocking backend health/wake-up probe (never flips
+      // normal screens into a global "Reconnecting to SAHAAY..." banner).
+      unawaited(
+        _connectivity.startBackgroundWakeUpProbe(
+          enterReconnectingOnFailure: false,
+        ),
+      );
+
+      // Step 4: Trigger every module independently in parallel so a slow
+      // weather API never delays river monitoring, and vice versa.
+      await Future.wait([
+        _bootstrapLocationAfterCache(restoredAnyLocation: restoredAnyLocation),
+        loadWeather(_selectedTaluka),
+        loadFloodRisk(_selectedTaluka),
+        loadAlerts(_selectedTaluka),
+        loadShelters(),
+        loadIncidents(),
+        loadPublicMapIncidents(),
+        loadNotifications(),
+        _syncEngine.syncPendingOperations(),
+      ]);
+    } finally {
+      _isInitializingDashboard = false;
+      _isBackgroundSyncing = false;
+      _safeNotify();
+      if (_pendingReconnectRefresh && !_disposed) {
+        _pendingReconnectRefresh = false;
+        _handleBackendReconnected(onlyRecoverable: true);
+      }
+    }
+  }
+
+  Future<void> _bootstrapLocationAfterCache({
+    required bool restoredAnyLocation,
+  }) async {
+    if (_currentLat == null || _currentLong == null) {
+      try {
         final quickFix = await _locationService.getLastKnownPosition();
-        if (quickFix != null && quickFix.hasCoordinates) {
+        if (quickFix != null && quickFix.hasCoordinates && !_disposed) {
           _currentLat = quickFix.latitude;
           _currentLong = quickFix.longitude;
           _locationStatus = LocationStateStatus.granted;
@@ -678,33 +809,51 @@ class CitizenAppProvider extends ChangeNotifier {
           }
           _recomputeShelterDistances();
           restoredAnyLocation = true;
+          _safeNotify();
         }
-      }
+      } catch (_) {}
+    }
 
-      // Hydrate all locally cached screens immediately before hitting the network.
-      await _hydrateAllCaches(_selectedTaluka);
+    await refreshLocation(
+      requestPermissionIfNeeded: true,
+      onlyIfFirstTime: true,
+      silentIfKnown: restoredAnyLocation,
+    );
+  }
 
-      // Start non-blocking backend health/wake-up probe concurrently so sleeping
-      // Render instances wake up without delaying cached UI display.
-      unawaited(_connectivity.startBackgroundWakeUpProbe());
+  /// Gently refreshes stale/failed monitoring modules and pending offline items
+  /// when the app returns from background to foreground.
+  Future<void> handleAppResumed() async {
+    if (_disposed || !_dashboardInitialized || !_isLoggedIn) return;
+    if (_connectivity.isOffline) return;
 
-      await Future.wait([
-        refreshLocation(
-          requestPermissionIfNeeded: true,
-          onlyIfFirstTime: true,
-          silentIfKnown: restoredAnyLocation,
-        ),
-        loadDashboardFeedsForTaluka(_selectedTaluka),
-        loadShelters(),
-        loadIncidents(),
-        loadPublicMapIncidents(),
-        loadNotifications(),
-        _syncEngine.syncPendingOperations(),
-      ]);
-    } finally {
-      _isInitializingDashboard = false;
-      _isBackgroundSyncing = false;
-      _safeNotify();
+    if (_syncEngine.pendingCount > 0) {
+      unawaited(syncPendingNow());
+    }
+
+    final now = DateTime.now();
+    bool isStaleOrFailed(ModuleSyncState state, DateTime? syncedAt) {
+      if (state.isFailed || state.isUnavailable) return true;
+      if (state.isCached) return true;
+      if (syncedAt == null) return true;
+      return now.difference(syncedAt) >= _resumeStaleAfter;
+    }
+
+    if (isStaleOrFailed(_weatherModuleState, _weatherSyncedAt) &&
+        _inFlightWeather == null) {
+      unawaited(loadWeather(_selectedTaluka));
+    }
+    if ((isStaleOrFailed(_floodRiskModuleState, _floodRiskSyncedAt) ||
+            isStaleOrFailed(
+              _riverDischargeModuleState,
+              _riverDischargeSyncedAt,
+            )) &&
+        _inFlightFlood == null) {
+      unawaited(loadFloodRisk(_selectedTaluka));
+    }
+    if (isStaleOrFailed(_alertsModuleState, _alertsSyncedAt) &&
+        _inFlightAlerts == null) {
+      unawaited(loadAlerts(_selectedTaluka));
     }
   }
 
@@ -726,6 +875,13 @@ class CitizenAppProvider extends ChangeNotifier {
       _sheltersState = DataLoadState.loaded;
       _sheltersSyncedAt = cachedShelters.syncedAt;
       _isSheltersCached = true;
+      _emergencyInfoModuleState = ModuleSyncState(
+        status: cachedShelters.items.isNotEmpty
+            ? ModuleSyncStatus.cached
+            : ModuleSyncStatus.unavailable,
+        lastUpdatedAt: cachedShelters.syncedAt,
+        hasData: cachedShelters.items.isNotEmpty,
+      );
     }
 
     final userId = _syncedUserId;
@@ -784,11 +940,23 @@ class CitizenAppProvider extends ChangeNotifier {
     if (cachedWeather != null && _weather == null) {
       _weather = cachedWeather;
       _weatherState = DataLoadState.loaded;
+      _weatherSyncedAt = cachedWeather.fetchedAt;
+      _weatherModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.cached,
+        lastUpdatedAt: cachedWeather.fetchedAt,
+        hasData: true,
+      );
       updated = true;
     }
     if (cachedFlood != null && _floodRisk == null) {
       _floodRisk = cachedFlood;
       _floodRiskState = DataLoadState.loaded;
+      _isFloodRiskCached = true;
+      _syncRiverSubModuleStates(
+        cachedFlood,
+        isCached: true,
+        isLoading: false,
+      );
       updated = true;
     }
     if (cachedAlerts != null && _alerts.isEmpty && _districtAlerts.isEmpty) {
@@ -797,9 +965,174 @@ class CitizenAppProvider extends ChangeNotifier {
       _alertsState = DataLoadState.loaded;
       _alertsSyncedAt = cachedAlerts.syncedAt;
       _isAlertsCached = true;
+      _alertsModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.cached,
+        lastUpdatedAt: cachedAlerts.syncedAt,
+        hasData:
+            cachedAlerts.matching.isNotEmpty || cachedAlerts.district.isNotEmpty,
+      );
       updated = true;
     }
-    if (updated) notifyListeners();
+    if (updated) _safeNotify();
+  }
+
+  void _syncRiverSubModuleStates(
+    CombinedFloodRisk? risk, {
+    required bool isCached,
+    String? error,
+    required bool isLoading,
+  }) {
+    final river = risk?.riverTelemetry;
+    final hasDischarge = river != null && river.hasDischargeMeasurement;
+    final hasAssessment = risk != null && risk.hasReliableAssessment;
+    final hasHistory = risk != null && risk.hasHistoryData;
+
+    final dischargeTs = river?.lastUpdated ?? risk?.fetchedAt;
+    if (hasDischarge) {
+      _isRiverDischargeCached = isCached;
+      _riverDischargeSyncedAt = dischargeTs ?? _riverDischargeSyncedAt;
+      _riverDischargeModuleState = ModuleSyncState(
+        status: isLoading
+            ? ModuleSyncStatus.refreshing
+            : (isCached ? ModuleSyncStatus.cached : ModuleSyncStatus.fresh),
+        lastUpdatedAt: _riverDischargeSyncedAt,
+        errorMessage: error,
+        hasData: true,
+      );
+    } else if (isLoading) {
+      _riverDischargeModuleState = _riverDischargeModuleState.copyWith(
+        status: ModuleSyncStatus.initialLoading,
+        clearErrorMessage: true,
+      );
+    } else if (error != null) {
+      _riverDischargeModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.failed,
+        lastUpdatedAt: _riverDischargeSyncedAt,
+        errorMessage: error,
+        hasData: false,
+      );
+    } else {
+      _riverDischargeModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.unavailable,
+        lastUpdatedAt: _riverDischargeSyncedAt,
+        hasData: false,
+      );
+    }
+
+    final assessmentTs = (!isCached && risk?.fetchedAt != null)
+        ? risk!.fetchedAt
+        : (river?.lastUpdated ?? risk?.fetchedAt);
+    if (hasAssessment) {
+      _isFloodRiskCached = isCached;
+      _floodRiskSyncedAt = assessmentTs ?? _floodRiskSyncedAt;
+      _floodRiskModuleState = ModuleSyncState(
+        status: isLoading
+            ? ModuleSyncStatus.refreshing
+            : (isCached ? ModuleSyncStatus.cached : ModuleSyncStatus.fresh),
+        lastUpdatedAt: _floodRiskSyncedAt,
+        errorMessage: error,
+        hasData: true,
+      );
+    } else if (isLoading) {
+      _floodRiskModuleState = _floodRiskModuleState.copyWith(
+        status: ModuleSyncStatus.initialLoading,
+        clearErrorMessage: true,
+      );
+    } else if (error != null) {
+      _floodRiskModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.failed,
+        lastUpdatedAt: _floodRiskSyncedAt,
+        errorMessage: error,
+        hasData: false,
+      );
+    } else {
+      _floodRiskModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.unavailable,
+        lastUpdatedAt: _floodRiskSyncedAt,
+        hasData: false,
+      );
+    }
+
+    if (hasHistory) {
+      _isRiverHistoryCached = isCached;
+      _riverHistorySyncedAt = dischargeTs ?? _riverHistorySyncedAt;
+      _riverHistoryError = null;
+      _riverHistoryState = DataLoadState.loaded;
+      _riverHistoryModuleState = ModuleSyncState(
+        status: isLoading
+            ? ModuleSyncStatus.refreshing
+            : (isCached ? ModuleSyncStatus.cached : ModuleSyncStatus.fresh),
+        lastUpdatedAt: _riverHistorySyncedAt,
+        hasData: true,
+      );
+    } else if (isLoading) {
+      _riverHistoryState = DataLoadState.loading;
+      _riverHistoryError = null;
+      _riverHistoryModuleState = _riverHistoryModuleState.copyWith(
+        status: ModuleSyncStatus.initialLoading,
+        clearErrorMessage: true,
+      );
+    } else if (error != null) {
+      _riverHistoryState = DataLoadState.error;
+      _riverHistoryError = error;
+      _riverHistoryModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.failed,
+        lastUpdatedAt: _riverHistorySyncedAt,
+        errorMessage: error,
+        hasData: false,
+      );
+    } else {
+      _riverHistoryState = DataLoadState.loaded;
+      _riverHistoryError = null;
+      _riverHistoryModuleState = ModuleSyncState(
+        status: ModuleSyncStatus.unavailable,
+        lastUpdatedAt: _riverHistorySyncedAt,
+        hasData: false,
+      );
+    }
+  }
+
+  bool _isTalukaActive(String taluka) =>
+      _selectedTaluka.toLowerCase() == taluka.trim().toLowerCase();
+
+  void _cancelModuleRetry(String key) {
+    _moduleRetryTimers.remove(key)?.cancel();
+    _moduleRetryAttempts.remove(key);
+  }
+
+  void _cancelAllModuleRetries() {
+    for (final timer in _moduleRetryTimers.values) {
+      timer.cancel();
+    }
+    _moduleRetryTimers.clear();
+    _moduleRetryAttempts.clear();
+  }
+
+  void _scheduleModuleRetry(
+    String key,
+    String taluka,
+    Future<void> Function() action,
+  ) {
+    if (_disposed || _connectivity.isOffline || !_isTalukaActive(taluka)) {
+      return;
+    }
+    if (_moduleRetryTimers.containsKey(key)) return;
+    final attempt = _moduleRetryAttempts[key] ?? 0;
+    if (attempt >= _maxModuleRetries) return;
+
+    final expMs =
+        _moduleRetryBaseDelay.inMilliseconds * (1 << attempt.clamp(0, 5));
+    final delay = Duration(
+      milliseconds: min(_moduleRetryMaxDelay.inMilliseconds, expMs),
+    );
+    _moduleRetryAttempts[key] = attempt + 1;
+    _moduleRetryTimers[key] = Timer(delay, () {
+      _moduleRetryTimers.remove(key);
+      if (_disposed || _connectivity.isOffline || !_isTalukaActive(taluka)) {
+        return;
+      }
+      unawaited(action());
+    });
   }
 
   void _recordGlobalSync() {
@@ -807,6 +1140,12 @@ class CitizenAppProvider extends ChangeNotifier {
     _lastSyncAt = now;
     _connectivity.reportNetworkSuccess();
     unawaited(_cacheService.saveLastGlobalSync(now));
+  }
+
+  void _recordSupabaseSync() {
+    // Supabase feeds (shelters, incidents, notifications, lost & found) track
+    // their own module timestamps and must never overwrite the SAHAAY
+    // monitoring backend's health status or global "Last sync" timestamp.
   }
 
   /// Resolves real GPS coordinates once permission is granted and reverse-geocodes
@@ -899,7 +1238,12 @@ class CitizenAppProvider extends ChangeNotifier {
 
     if (!_disposed &&
         previousTaluka.toLowerCase() != _selectedTaluka.toLowerCase()) {
-      await loadDashboardFeedsForTaluka(_selectedTaluka, force: true);
+      _cancelAllModuleRetries();
+      await loadWeather(_selectedTaluka, force: true);
+      if (!_disposed && _isTalukaActive(_selectedTaluka)) {
+        unawaited(loadFloodRisk(_selectedTaluka, force: true));
+        unawaited(loadAlerts(_selectedTaluka, force: true));
+      }
     }
   }
 
@@ -929,25 +1273,72 @@ class CitizenAppProvider extends ChangeNotifier {
     );
 
     if (changed || _weather == null) {
-      _weather = null;
-      _floodRisk = null;
-      _alerts = const [];
-      _districtAlerts = const [];
+      _cancelAllModuleRetries();
+      final cachedWeather = await _cacheService.loadWeather(normalized);
+      final cachedFlood = await _cacheService.loadFloodRisk(normalized);
+      final cachedAlerts = await _cacheService.loadAlerts(normalized);
+      if (_disposed || !_isTalukaActive(normalized)) return;
+
+      _weather = cachedWeather;
+      _weatherError = null;
+      _weatherSyncedAt = cachedWeather?.fetchedAt;
+      _weatherState =
+          cachedWeather != null ? DataLoadState.loaded : DataLoadState.loading;
+      _weatherModuleState = cachedWeather != null
+          ? ModuleSyncState(
+              status: ModuleSyncStatus.cached,
+              lastUpdatedAt: cachedWeather.fetchedAt,
+              hasData: true,
+            )
+          : const ModuleSyncState.initial();
+
+      _floodRisk = cachedFlood;
+      _floodRiskError = null;
+      _floodRiskState =
+          cachedFlood != null ? DataLoadState.loaded : DataLoadState.loading;
+      _syncRiverSubModuleStates(
+        cachedFlood,
+        isCached: cachedFlood != null,
+        isLoading: cachedFlood == null,
+      );
+
+      _alerts = cachedAlerts?.matching ?? const [];
+      _districtAlerts = cachedAlerts?.district ?? const [];
       _alertsError = null;
-      _isAlertsCached = false;
-      await _hydrateCachedData(normalized);
-      await loadDashboardFeedsForTaluka(normalized, force: true);
+      _alertsSyncedAt = cachedAlerts?.syncedAt;
+      _isAlertsCached = cachedAlerts != null;
+      _alertsState =
+          cachedAlerts != null ? DataLoadState.loaded : DataLoadState.loading;
+      _alertsModuleState = cachedAlerts != null
+          ? ModuleSyncState(
+              status: ModuleSyncStatus.cached,
+              lastUpdatedAt: cachedAlerts.syncedAt,
+              hasData: cachedAlerts.matching.isNotEmpty ||
+                  cachedAlerts.district.isNotEmpty,
+            )
+          : const ModuleSyncState.initial();
+
+      _safeNotify();
+      await Future.wait([
+        loadWeather(normalized, force: true),
+        loadFloodRisk(normalized, force: true),
+        loadAlerts(normalized, force: true),
+      ]);
     }
   }
 
   /// Refreshes weather, flood risk, and active alerts using the single combined
-  /// FastAPI `/dashboard/{taluka}` endpoint when available (saving 3 round-trips
-  /// on 2G/3G), with automatic transparent fallback to individual endpoints.
+  /// FastAPI `/dashboard/{taluka}` endpoint when available, while isolating
+  /// failures per module and falling back automatically to independent calls
+  /// (including direct Open-Meteo weather) so one failing API never blanks
+  /// unrelated cards.
   Future<void> loadDashboardFeedsForTaluka(
     String taluka, {
     bool force = false,
   }) async {
-    if (!force && _inFlightDashboardBundle != null && _activeLoadTaluka == taluka) {
+    if (!force &&
+        _inFlightDashboardBundle != null &&
+        _activeLoadTaluka == taluka) {
       return _inFlightDashboardBundle!;
     }
     if (!force &&
@@ -964,20 +1355,41 @@ class CitizenAppProvider extends ChangeNotifier {
     _activeLoadTaluka = taluka;
 
     final future = () async {
-      if (_weather == null ||
-          _weather!.taluka.toLowerCase() != taluka.toLowerCase()) {
+      final hasMatchingWeather = _weather != null &&
+          _weather!.taluka.toLowerCase() == taluka.toLowerCase();
+      if (!hasMatchingWeather) {
         _weatherState = DataLoadState.loading;
+        _weatherModuleState = const ModuleSyncState.initial();
+      } else {
+        _weatherModuleState = _weatherModuleState.copyWith(
+          status: ModuleSyncStatus.refreshing,
+          clearErrorMessage: true,
+        );
       }
-      if (_floodRisk == null) {
+
+      if (_floodRisk == null || !_floodRisk!.hasReliableAssessment) {
         _floodRiskState = DataLoadState.loading;
       }
+      _syncRiverSubModuleStates(
+        _floodRisk,
+        isCached: _isFloodRiskCached,
+        isLoading: true,
+      );
+
       if (_alertsState == DataLoadState.idle && _alerts.isEmpty) {
         _alertsState = DataLoadState.loading;
+        _alertsModuleState = const ModuleSyncState.initial();
+      } else {
+        _alertsModuleState = _alertsModuleState.copyWith(
+          status: ModuleSyncStatus.refreshing,
+          clearErrorMessage: true,
+        );
       }
+
       _weatherError = null;
       _floodRiskError = null;
       _alertsError = null;
-      notifyListeners();
+      _safeNotify();
 
       try {
         final bundle = await _apiService.fetchDashboardBundle(
@@ -985,7 +1397,7 @@ class CitizenAppProvider extends ChangeNotifier {
           refresh: force,
         );
         if (bundle == null) {
-          // Legacy backend or mock without `/dashboard/{taluka}`: fall back cleanly.
+          // Legacy backend or mock without `/dashboard/{taluka}`: run independently.
           await Future.wait([
             loadWeather(taluka, force: force),
             loadFloodRisk(taluka, force: force),
@@ -994,58 +1406,109 @@ class CitizenAppProvider extends ChangeNotifier {
           return;
         }
 
+        if (_disposed) return;
+
+        // 1. Weather (save cache for requested taluka; try Open-Meteo fallback if missing).
         if (bundle.weather != null) {
-          _weather = bundle.weather;
-          _weatherState = DataLoadState.loaded;
-          _weatherError = null;
           await _cacheService.saveWeather(taluka, bundle.weather!);
-        } else {
-          _weatherError = bundle.weatherError ?? 'Weather unavailable.';
-          if (_weather != null &&
-              _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
-            _weather = _weather!.copyWith(isCached: true);
+          if (_isTalukaActive(taluka)) {
+            _weather = bundle.weather;
             _weatherState = DataLoadState.loaded;
-          } else {
-            _weatherState = DataLoadState.error;
+            _weatherError = null;
+            _weatherSyncedAt = bundle.weather!.fetchedAt ?? DateTime.now();
+            _weatherModuleState = ModuleSyncState(
+              status: bundle.weather!.isCached || bundle.weather!.isStale
+                  ? ModuleSyncStatus.cached
+                  : ModuleSyncStatus.fresh,
+              lastUpdatedAt: bundle.weather!.fetchedAt,
+              hasData: true,
+            );
+            _cancelModuleRetry('weather');
           }
+        } else if (_isTalukaActive(taluka)) {
+          // Try independent weather fetch (which includes direct Open-Meteo fallback).
+          unawaited(loadWeather(taluka, force: force));
         }
 
-        if (bundle.floodRisk != null && bundle.floodRisk!.hasAnyData) {
-          _floodRisk = bundle.floodRisk;
-          _floodRiskState = DataLoadState.loaded;
-          _floodRiskError = null;
+        // 2. Flood risk & River discharge & History (never overwrite valid cache with empty shell).
+        if (bundle.floodRisk != null &&
+            bundle.floodRisk!.hasReliableAssessment) {
           await _cacheService.saveFloodRisk(taluka, bundle.floodRisk!);
-        } else {
-          _floodRiskError = bundle.floodError ?? 'Flood-risk telemetry unavailable.';
-          if (_floodRisk != null) {
+          if (_isTalukaActive(taluka)) {
+            _floodRisk = bundle.floodRisk;
+            _floodRiskState = DataLoadState.loaded;
+            _floodRiskError = null;
+            _isFloodRiskCached = false;
+            _syncRiverSubModuleStates(
+              bundle.floodRisk,
+              isCached: false,
+              isLoading: false,
+            );
+            _cancelModuleRetry('flood');
+          }
+        } else if (_isTalukaActive(taluka)) {
+          final err = bundle.floodError ?? 'Flood-risk telemetry unavailable.';
+          _floodRiskError = err;
+          if (_floodRisk != null && _floodRisk!.hasReliableAssessment) {
             _floodRisk = _floodRisk!.copyWith(isCached: true);
             _floodRiskState = DataLoadState.loaded;
+            _syncRiverSubModuleStates(
+              _floodRisk,
+              isCached: true,
+              error: err,
+              isLoading: false,
+            );
           } else {
             _floodRiskState = DataLoadState.error;
+            _syncRiverSubModuleStates(
+              null,
+              isCached: false,
+              error: err,
+              isLoading: false,
+            );
           }
         }
 
-        _alerts = bundle.matchingAlerts;
-        _districtAlerts = bundle.districtAlerts;
-        _alertsState = DataLoadState.loaded;
-        _alertsError = null;
-        _alertsSyncedAt = DateTime.now();
-        _isAlertsCached = false;
+        // 3. Community alerts
+        final now = DateTime.now();
         await _cacheService.saveAlerts(
           taluka: taluka,
-          matchingAlerts: _alerts,
-          districtAlerts: _districtAlerts,
+          matchingAlerts: bundle.matchingAlerts,
+          districtAlerts: bundle.districtAlerts,
         );
-
-        _dashboardBundleSyncedAt = DateTime.now();
-        _recordGlobalSync();
+        if (_isTalukaActive(taluka)) {
+          _alerts = bundle.matchingAlerts;
+          _districtAlerts = bundle.districtAlerts;
+          _alertsState = DataLoadState.loaded;
+          _alertsError = null;
+          _alertsSyncedAt = now;
+          _isAlertsCached = false;
+          _alertsModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.fresh,
+            lastUpdatedAt: now,
+            hasData: _alerts.isNotEmpty || _districtAlerts.isNotEmpty,
+          );
+          _cancelModuleRetry('alerts');
+          _dashboardBundleSyncedAt = now;
+          _recordGlobalSync();
+        }
       } on SahaayApiException catch (err) {
         if (err.isNetworkError) {
           _connectivity.reportNetworkFailure();
         }
-        _applyDashboardFeedsFailure(taluka, err.message);
-      } catch (err) {
-        _applyDashboardFeedsFailure(taluka, err.toString());
+        // Do NOT fail all 3 modules together — fall back independently so
+        // Open-Meteo direct weather or fast endpoints still succeed.
+        await Future.wait([
+          loadWeather(taluka, force: force),
+          loadFloodRisk(taluka, force: force),
+          loadAlerts(taluka, force: force),
+        ]);
+      } catch (_) {
+        await Future.wait([
+          loadWeather(taluka, force: force),
+          loadFloodRisk(taluka, force: force),
+          loadAlerts(taluka, force: force),
+        ]);
       } finally {
         _inFlightDashboardBundle = null;
         _safeNotify();
@@ -1056,42 +1519,14 @@ class CitizenAppProvider extends ChangeNotifier {
     return future;
   }
 
-  void _applyDashboardFeedsFailure(String taluka, String message) {
-    _weatherError = message;
-    if (_weather != null &&
-        _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
-      _weather = _weather!.copyWith(isCached: true);
-      _weatherState = DataLoadState.loaded;
-    } else {
-      _weatherState = DataLoadState.error;
-    }
-
-    _floodRiskError = message;
-    if (_floodRisk != null) {
-      _floodRisk = _floodRisk!.copyWith(isCached: true);
-      _floodRiskState = DataLoadState.loaded;
-    } else {
-      _floodRiskState = DataLoadState.error;
-    }
-
-    _alertsError = message;
-    if (_alerts.isNotEmpty || _districtAlerts.isNotEmpty) {
-      _alerts = _alerts.map((a) => a.copyWith(isCached: true)).toList();
-      _districtAlerts =
-          _districtAlerts.map((a) => a.copyWith(isCached: true)).toList();
-      _isAlertsCached = true;
-      _alertsState = DataLoadState.loaded;
-    } else {
-      _alertsState = DataLoadState.error;
-    }
-  }
-
   Future<void> refreshAllDashboardData() async {
     _isBackgroundSyncing = true;
     notifyListeners();
     try {
       await Future.wait([
-        loadDashboardFeedsForTaluka(_selectedTaluka, force: true),
+        loadWeather(_selectedTaluka, force: true),
+        loadFloodRisk(_selectedTaluka, force: true),
+        loadAlerts(_selectedTaluka, force: true),
         loadMapOverview(force: true),
         loadShelters(force: true),
         loadIncidents(force: true),
@@ -1103,6 +1538,10 @@ class CitizenAppProvider extends ChangeNotifier {
       _isInitializingDashboard = false;
       _isBackgroundSyncing = false;
       _safeNotify();
+      if (_pendingReconnectRefresh && !_disposed) {
+        _pendingReconnectRefresh = false;
+        _handleBackendReconnected(onlyRecoverable: true);
+      }
     }
   }
 
@@ -1124,36 +1563,82 @@ class CitizenAppProvider extends ChangeNotifier {
     _activeLoadTaluka = taluka;
 
     final future = () async {
-      if (_weather == null ||
-          _weather!.taluka.toLowerCase() != taluka.toLowerCase()) {
+      final hasMatching = _weather != null &&
+          _weather!.taluka.toLowerCase() == taluka.toLowerCase();
+      if (!hasMatching) {
         _weatherState = DataLoadState.loading;
+        _weatherModuleState = const ModuleSyncState.initial();
+      } else {
+        _weatherModuleState = _weatherModuleState.copyWith(
+          status: ModuleSyncStatus.refreshing,
+          clearErrorMessage: true,
+        );
       }
       _weatherError = null;
-      notifyListeners();
+      _safeNotify();
 
       try {
         final fresh = await _apiService.fetchWeather(taluka, refresh: force);
+        await _cacheService.saveWeather(taluka, fresh);
+        if (_disposed || !_isTalukaActive(taluka)) return;
+
         _weather = fresh;
         _weatherState = DataLoadState.loaded;
         _weatherError = null;
-        await _cacheService.saveWeather(taluka, fresh);
-        _recordGlobalSync();
+        _weatherSyncedAt = fresh.fetchedAt ?? DateTime.now();
+        _weatherModuleState = ModuleSyncState(
+          status: fresh.isCached || fresh.isStale
+              ? ModuleSyncStatus.cached
+              : ModuleSyncStatus.fresh,
+          lastUpdatedAt: fresh.fetchedAt,
+          hasData: true,
+        );
+        _cancelModuleRetry('weather');
+        _lastWeatherErrorWasNetwork = false;
+        if (!fresh.isCached && !fresh.isStale) {
+          _recordGlobalSync();
+        } else {
+          _connectivity.reportNetworkSuccess();
+        }
       } catch (err) {
-        if (err is SahaayApiException && err.isNetworkError) {
+        final isNet = err is SahaayApiException && err.isNetworkError;
+        _lastWeatherErrorWasNetwork = isNet;
+        if (isNet) {
           _connectivity.reportNetworkFailure();
         }
-        _weatherError = err.toString();
+        if (_disposed || !_isTalukaActive(taluka)) return;
+        final errText = err.toString();
+        _weatherError = errText;
         if (_weather != null &&
             _weather!.taluka.toLowerCase() == taluka.toLowerCase()) {
           _weather = _weather!.copyWith(
             isCached: true,
             isStale: true,
             weatherStatus: 'stale',
-            staleReason: err.toString(),
+            staleReason: errText,
           );
           _weatherState = DataLoadState.loaded;
+          _weatherModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.cached,
+            lastUpdatedAt: _weather!.fetchedAt,
+            errorMessage: errText,
+            hasData: true,
+          );
         } else {
           _weatherState = DataLoadState.error;
+          _weatherModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.failed,
+            lastUpdatedAt: _weatherSyncedAt,
+            errorMessage: errText,
+            hasData: false,
+          );
+        }
+        if (_isNetworkExceptionOnly(err)) {
+          _scheduleModuleRetry(
+            'weather',
+            taluka,
+            () => loadWeather(taluka, force: true),
+          );
         }
       } finally {
         _inFlightWeather = null;
@@ -1172,11 +1657,18 @@ class CitizenAppProvider extends ChangeNotifier {
     _activeLoadTaluka = taluka;
 
     final future = () async {
-      if (_floodRisk == null) {
+      final hasCachedAssessment =
+          _floodRisk != null && _floodRisk!.hasReliableAssessment;
+      if (!hasCachedAssessment) {
         _floodRiskState = DataLoadState.loading;
       }
       _floodRiskError = null;
-      notifyListeners();
+      _syncRiverSubModuleStates(
+        _floodRisk,
+        isCached: _isFloodRiskCached,
+        isLoading: true,
+      );
+      _safeNotify();
 
       final coord = GeoUtils.findTaluka(taluka);
       RiverTelemetry? river;
@@ -1185,69 +1677,147 @@ class CitizenAppProvider extends ChangeNotifier {
       var hadNetworkError = false;
 
       void publishPartialIfAny() {
-        if (river == null && ml == null) return;
+        if (_disposed || !_isTalukaActive(taluka)) return;
+        // Preserve existing valid cached discharge if a partial river payload
+        // came back as an empty UNAVAILABLE shell.
+        final effectiveRiver =
+            (river != null && river!.hasDischargeMeasurement)
+                ? river
+                : (_floodRisk?.hasVerifiedRiverData == true
+                    ? _floodRisk!.riverTelemetry
+                    : river);
+        final effectiveMl = ml ?? _floodRisk?.mlPrediction;
         final partial = CombinedFloodRisk(
-          riverTelemetry: river,
-          mlPrediction: ml,
+          riverTelemetry: effectiveRiver,
+          mlPrediction: effectiveMl,
           fetchedAt: DateTime.now(),
         );
+        if (!partial.hasReliableAssessment) return;
         _floodRisk = partial;
         _floodRiskState = DataLoadState.loaded;
         _floodRiskError = null;
-        notifyListeners();
+        _syncRiverSubModuleStates(
+          partial,
+          isCached: false,
+          isLoading: false,
+        );
+        _safeNotify();
       }
 
-      await Future.wait<void>([
-        () async {
-          try {
-            river = await _apiService.fetchRiverTelemetry(
-              taluka,
-              lat: coord.lat,
-              lon: coord.long,
-            );
-            publishPartialIfAny();
-          } catch (err) {
-            if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
-            lastError = err.toString();
-          }
-        }(),
-        () async {
-          try {
-            ml = await _apiService.predictRisk(taluka);
-            publishPartialIfAny();
-          } catch (err) {
-            if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
-            lastError ??= err.toString();
-          }
-        }(),
-      ]);
+      try {
+        await Future.wait<void>([
+          () async {
+            try {
+              river = await _apiService.fetchRiverTelemetry(
+                taluka,
+                lat: coord.lat,
+                lon: coord.long,
+                refresh: force,
+              );
+              publishPartialIfAny();
+            } catch (err) {
+              if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
+              lastError = err.toString();
+            }
+          }(),
+          () async {
+            try {
+              ml = await _apiService.predictRisk(taluka);
+              publishPartialIfAny();
+            } catch (err) {
+              if (_isNetworkExceptionOnly(err)) hadNetworkError = true;
+              lastError ??= err.toString();
+            }
+          }(),
+        ]);
 
-      if (river != null || ml != null) {
-        final combined = CombinedFloodRisk(
-          riverTelemetry: river,
-          mlPrediction: ml,
+        final freshRiverValid =
+            river != null && river!.hasDischargeMeasurement;
+        final freshMl = ml;
+        final freshCandidate = CombinedFloodRisk(
+          riverTelemetry: freshRiverValid ? river : null,
+          mlPrediction: freshMl,
           fetchedAt: DateTime.now(),
         );
-        _floodRisk = combined;
-        _floodRiskState = DataLoadState.loaded;
-        _floodRiskError = null;
-        await _cacheService.saveFloodRisk(taluka, combined);
-        _recordGlobalSync();
-      } else {
-        if (hadNetworkError) {
-          _connectivity.reportNetworkFailure();
-        }
-        _floodRiskError = lastError ?? 'Flood-risk telemetry unavailable.';
-        if (_floodRisk != null) {
-          _floodRisk = _floodRisk!.copyWith(isCached: true);
-          _floodRiskState = DataLoadState.loaded;
-        } else {
-          _floodRiskState = DataLoadState.error;
-        }
-      }
 
-      _inFlightFlood = null;
-      _safeNotify();
+        if (freshCandidate.hasReliableAssessment) {
+          if (_disposed || !_isTalukaActive(taluka)) {
+            await _cacheService.saveFloodRisk(taluka, freshCandidate);
+            return;
+          }
+
+          // If fresh response had ML but river failed / returned UNAVAILABLE,
+          // preserve the previously cached verified river reading separately
+          // and honestly mark discharge as cached while keeping assessment live.
+          final preservedRiver = freshRiverValid
+              ? river
+              : (_floodRisk?.hasVerifiedRiverData == true
+                  ? _floodRisk!.riverTelemetry
+                  : river);
+          final resolved = CombinedFloodRisk(
+            riverTelemetry: preservedRiver,
+            mlPrediction: freshMl,
+            fetchedAt: DateTime.now(),
+            isCached: false,
+          );
+          await _cacheService.saveFloodRisk(taluka, resolved);
+          _floodRisk = resolved;
+          _floodRiskState = DataLoadState.loaded;
+          _floodRiskError = null;
+          _isFloodRiskCached = false;
+          _syncRiverSubModuleStates(
+            resolved,
+            isCached: false,
+            isLoading: false,
+          );
+          if (!freshRiverValid && _floodRisk?.hasVerifiedRiverData == true) {
+            _isRiverDischargeCached = true;
+            _riverDischargeModuleState = _riverDischargeModuleState.copyWith(
+              status: ModuleSyncStatus.cached,
+              errorMessage: lastError ?? 'River gauge unavailable; showing cached reading.',
+            );
+          }
+          _cancelModuleRetry('flood');
+          _lastFloodErrorWasNetwork = false;
+          _recordGlobalSync();
+        } else {
+          _lastFloodErrorWasNetwork = hadNetworkError;
+          if (hadNetworkError) {
+            _connectivity.reportNetworkFailure();
+          }
+          if (_disposed || !_isTalukaActive(taluka)) return;
+          final errText = lastError ?? 'Flood-risk telemetry unavailable.';
+          _floodRiskError = errText;
+          if (_floodRisk != null && _floodRisk!.hasReliableAssessment) {
+            _floodRisk = _floodRisk!.copyWith(isCached: true);
+            _floodRiskState = DataLoadState.loaded;
+            _syncRiverSubModuleStates(
+              _floodRisk,
+              isCached: true,
+              error: errText,
+              isLoading: false,
+            );
+          } else {
+            _floodRiskState = DataLoadState.error;
+            _syncRiverSubModuleStates(
+              null,
+              isCached: false,
+              error: errText,
+              isLoading: false,
+            );
+          }
+          if (hadNetworkError) {
+            _scheduleModuleRetry(
+              'flood',
+              taluka,
+              () => loadFloodRisk(taluka, force: true),
+            );
+          }
+        }
+      } finally {
+        _inFlightFlood = null;
+        _safeNotify();
+      }
     }();
 
     _inFlightFlood = future;
@@ -1261,16 +1831,23 @@ class CitizenAppProvider extends ChangeNotifier {
     if (!force &&
         _alertsSyncedAt != null &&
         DateTime.now().difference(_alertsSyncedAt!) < _softRefreshCooldown &&
-        _alertsState == DataLoadState.loaded) {
+        _alertsState == DataLoadState.loaded &&
+        !_isAlertsCached) {
       return;
     }
 
     final future = () async {
       if (_alertsState == DataLoadState.idle && _alerts.isEmpty) {
         _alertsState = DataLoadState.loading;
+        _alertsModuleState = const ModuleSyncState.initial();
+      } else {
+        _alertsModuleState = _alertsModuleState.copyWith(
+          status: ModuleSyncStatus.refreshing,
+          clearErrorMessage: true,
+        );
       }
       _alertsError = null;
-      notifyListeners();
+      _safeNotify();
 
       try {
         final allActive = await _apiService.fetchActiveAlerts(limit: 50);
@@ -1284,31 +1861,64 @@ class CitizenAppProvider extends ChangeNotifier {
           return alertTaluka != tLow && alertTaluka != 'all';
         }).toList();
 
-        _alerts = matching;
-        _districtAlerts = others;
-        _alertsState = DataLoadState.loaded;
-        _alertsError = null;
-        _alertsSyncedAt = DateTime.now();
-        _isAlertsCached = false;
         await _cacheService.saveAlerts(
           taluka: taluka,
           matchingAlerts: matching,
           districtAlerts: others,
         );
+        if (_disposed || !_isTalukaActive(taluka)) return;
+
+        final now = DateTime.now();
+        _alerts = matching;
+        _districtAlerts = others;
+        _alertsState = DataLoadState.loaded;
+        _alertsError = null;
+        _alertsSyncedAt = now;
+        _isAlertsCached = false;
+        _alertsModuleState = ModuleSyncState(
+          status: ModuleSyncStatus.fresh,
+          lastUpdatedAt: now,
+          hasData: matching.isNotEmpty || others.isNotEmpty,
+        );
+        _cancelModuleRetry('alerts');
+        _lastAlertsErrorWasNetwork = false;
         _recordGlobalSync();
       } catch (err) {
-        if (err is SahaayApiException && err.isNetworkError) {
+        final isNet = err is SahaayApiException && err.isNetworkError;
+        _lastAlertsErrorWasNetwork = isNet;
+        if (isNet) {
           _connectivity.reportNetworkFailure();
         }
-        _alertsError = err.toString();
+        if (_disposed || !_isTalukaActive(taluka)) return;
+        final errText = err.toString();
+        _alertsError = errText;
         if (_alerts.isNotEmpty || _districtAlerts.isNotEmpty) {
           _alerts = _alerts.map((a) => a.copyWith(isCached: true)).toList();
           _districtAlerts =
               _districtAlerts.map((a) => a.copyWith(isCached: true)).toList();
           _isAlertsCached = true;
           _alertsState = DataLoadState.loaded;
+          _alertsModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.cached,
+            lastUpdatedAt: _alertsSyncedAt,
+            errorMessage: errText,
+            hasData: true,
+          );
         } else {
           _alertsState = DataLoadState.error;
+          _alertsModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.failed,
+            lastUpdatedAt: _alertsSyncedAt,
+            errorMessage: errText,
+            hasData: false,
+          );
+        }
+        if (_isNetworkExceptionOnly(err)) {
+          _scheduleModuleRetry(
+            'alerts',
+            taluka,
+            () => loadAlerts(taluka, force: true),
+          );
         }
       } finally {
         _inFlightAlerts = null;
@@ -1441,11 +2051,19 @@ class CitizenAppProvider extends ChangeNotifier {
         _recomputeShelterDistances();
         _sheltersState = DataLoadState.loaded;
         _sheltersError = null;
-        _sheltersSyncedAt = DateTime.now();
+        final now = DateTime.now();
+        _sheltersSyncedAt = now;
         _isSheltersCached = false;
+        _emergencyInfoModuleState = ModuleSyncState(
+          status: liveShelters.isNotEmpty
+              ? ModuleSyncStatus.fresh
+              : ModuleSyncStatus.unavailable,
+          lastUpdatedAt: now,
+          hasData: liveShelters.isNotEmpty,
+        );
         await _cacheService.saveSafeZones(liveShelters);
         if (!_connectivity.isOffline) {
-          _recordGlobalSync();
+          _recordSupabaseSync();
         }
         _safeZoneUnsub ??= repo.subscribeToUpdates(() {
           loadShelters(force: true);
@@ -1457,9 +2075,21 @@ class CitizenAppProvider extends ChangeNotifier {
         _sheltersError = 'Unable to load shelters from server. Showing cached data.';
         if (_safeZones.isEmpty) {
           _sheltersState = DataLoadState.error;
+          _emergencyInfoModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.failed,
+            lastUpdatedAt: _sheltersSyncedAt,
+            errorMessage: _sheltersError,
+            hasData: false,
+          );
         } else {
           _isSheltersCached = true;
           _sheltersState = DataLoadState.loaded;
+          _emergencyInfoModuleState = ModuleSyncState(
+            status: ModuleSyncStatus.cached,
+            lastUpdatedAt: _sheltersSyncedAt,
+            errorMessage: _sheltersError,
+            hasData: true,
+          );
         }
       } finally {
         _inFlightShelters = null;
@@ -1497,7 +2127,7 @@ class CitizenAppProvider extends ChangeNotifier {
         _mergePublicIncidentsFromList(
           rows.where((r) => r.isPublicMapVisible).toList(),
         );
-        _recordGlobalSync();
+        _recordSupabaseSync();
         _incidentsUnsub ??= repo.subscribeToMyIncidents(
           userId: userId,
           onChanged: () => loadIncidents(force: true),
@@ -1548,64 +2178,78 @@ class CitizenAppProvider extends ChangeNotifier {
     if (!force && _inFlightPublicMapIncidents != null) {
       return _inFlightPublicMapIncidents!;
     }
+    if (!force &&
+        _publicMapIncidentsSyncedAt != null &&
+        DateTime.now().difference(_publicMapIncidentsSyncedAt!) <
+            _softRefreshCooldown &&
+        _publicMapIncidents.isNotEmpty &&
+        !_isPublicMapIncidentsCached) {
+      return;
+    }
     final future = () async {
-      final combined = <String, IncidentReport>{};
-      final repo = _incidentRepo;
-      if (repo is RiskWorkflowIncidentRepository) {
-        final riskRepo = repo as RiskWorkflowIncidentRepository;
-        try {
-        final supabasePublic = await riskRepo.fetchPublicMapIncidents(limit: 60);
-        for (final item in supabasePublic) {
-          if (item.isPublicMapVisible) {
-            combined[item.id] = item;
-          }
+      try {
+        final combined = <String, IncidentReport>{};
+        final repo = _incidentRepo;
+        if (repo is RiskWorkflowIncidentRepository) {
+          final riskRepo = repo as RiskWorkflowIncidentRepository;
+          try {
+            final supabasePublic =
+                await riskRepo.fetchPublicMapIncidents(limit: 60);
+            for (final item in supabasePublic) {
+              if (item.isPublicMapVisible) {
+                combined[item.id] = item;
+              }
+            }
+            if (riskRepo is SupabaseIncidentRepository &&
+                _syncedUserId != null &&
+                _syncedUserId!.isNotEmpty) {
+              final myVotes = await riskRepo.fetchMyIncidentResponses(
+                userId: _syncedUserId!,
+              );
+              if (myVotes.isNotEmpty) {
+                _myVotedIncidentActions.addAll(myVotes);
+              }
+              final dbThreshold =
+                  await riskRepo.fetchCommunityConfirmThreshold();
+              if (dbThreshold >= 1) {
+                _communityConfirmThreshold = dbThreshold;
+              }
+            }
+            _publicIncidentsUnsub ??= riskRepo.subscribeToPublicMapIncidents(
+              onChanged: () => loadPublicMapIncidents(force: true),
+            );
+          } catch (_) {}
         }
-        if (riskRepo is SupabaseIncidentRepository &&
-            _syncedUserId != null &&
-            _syncedUserId!.isNotEmpty) {
-          final myVotes = await riskRepo.fetchMyIncidentResponses(
-            userId: _syncedUserId!,
-          );
-          if (myVotes.isNotEmpty) {
-            _myVotedIncidentActions.addAll(myVotes);
-          }
-          final dbThreshold = await riskRepo.fetchCommunityConfirmThreshold();
-          if (dbThreshold >= 1) {
-            _communityConfirmThreshold = dbThreshold;
-          }
+        if (!_connectivity.isOffline) {
+          try {
+            final backendPublic = await _apiService.fetchPublicMapIncidents();
+            for (final item in backendPublic) {
+              if (item.isPublicMapVisible) {
+                combined.putIfAbsent(item.id, () => item);
+              }
+            }
+          } catch (_) {}
         }
-        _publicIncidentsUnsub ??= riskRepo.subscribeToPublicMapIncidents(
-          onChanged: () => loadPublicMapIncidents(force: true),
-        );
-        } catch (_) {}
-      }
-      if (!_connectivity.isOffline) {
-        try {
-          final backendPublic = await _apiService.fetchPublicMapIncidents();
-          for (final item in backendPublic) {
-            if (item.isPublicMapVisible) {
-              combined.putIfAbsent(item.id, () => item);
+        if (_disposed) return;
+        if (combined.isNotEmpty || _publicMapIncidents.isEmpty) {
+          // Keep local user's immediately visible submissions even before server echo.
+          for (final local in _incidents) {
+            if (local.isPublicMapVisible) {
+              combined.putIfAbsent(local.id, () => local);
             }
           }
-        } catch (_) {}
-      }
-      if (combined.isNotEmpty || _publicMapIncidents.isEmpty) {
-        // Keep local user's immediately visible submissions even before server echo.
-        for (final local in _incidents) {
-          if (local.isPublicMapVisible) {
-            combined.putIfAbsent(local.id, () => local);
-          }
+          final nextList = combined.values.toList()
+            ..sort((a, b) => (b.createdAt ?? DateTime(2000))
+                .compareTo(a.createdAt ?? DateTime(2000)));
+          _publicMapIncidents = nextList;
+          _publicMapIncidentsSyncedAt = DateTime.now();
+          _isPublicMapIncidentsCached = false;
+          unawaited(_cacheService.savePublicMapIncidents(nextList));
+          _safeNotify();
         }
-        final nextList = combined.values.toList()
-          ..sort((a, b) => (b.createdAt ?? DateTime(2000))
-              .compareTo(a.createdAt ?? DateTime(2000)));
-        _publicMapIncidents = nextList;
-        _publicMapIncidentsSyncedAt = DateTime.now();
-        _isPublicMapIncidentsCached = false;
-        unawaited(_cacheService.savePublicMapIncidents(nextList));
-        notifyListeners();
+      } finally {
+        _inFlightPublicMapIncidents = null;
       }
-      _inFlightPublicMapIncidents = null;
     }();
     _inFlightPublicMapIncidents = future;
     return future;
@@ -2111,7 +2755,7 @@ class CitizenAppProvider extends ChangeNotifier {
             search.isEmpty) {
           await _cacheService.saveLostFound(rows);
         }
-        _recordGlobalSync();
+        _recordSupabaseSync();
         _lostFoundUnsub ??= repo.subscribeToUpdates(() {
           loadLostFound(
             taluka: taluka,
@@ -2303,7 +2947,7 @@ class CitizenAppProvider extends ChangeNotifier {
         _notificationsSyncedAt = DateTime.now();
         _isNotificationsCached = false;
         await _cacheService.saveCitizenNotifications(userId, rows);
-        _recordGlobalSync();
+        _recordSupabaseSync();
         _notificationsUnsub ??= repo.subscribeToMyNotifications(
           userId: userId,
           onChanged: (incoming) {
@@ -2984,6 +3628,7 @@ class CitizenAppProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cancelAllModuleRetries();
     _clearSubscriptions();
     _connectivity.removeOnReconnectListener(_handleBackendReconnected);
     _connectivity.removeListener(_onConnectivityOrSyncChanged);

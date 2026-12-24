@@ -183,7 +183,7 @@ void main() {
   );
 
   testWidgets(
-    'Home Screen SOS UI matches dedicated SOS screen and executes confirm -> sending -> confirmed without fake success',
+    'Home Screen SOS pill navigates to Emergency SOS screen with animated ripple button and confirms backend delivery without fake success',
     (tester) async {
       tester.view.physicalSize = const Size(412, 915);
       tester.view.devicePixelRatio = 1.0;
@@ -290,12 +290,26 @@ void main() {
         ),
       );
 
-      // Let async dashboard init finish using bounded pumps (ripple animates continuously).
+      // Let async dashboard init finish.
       for (var i = 0; i < 8; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      // Home Screen reuses the exact same SosRippleButton widget and visual hierarchy.
+      // Home Screen keeps the dark-navy Emergency Quick Actions pill SOS button (no inline circle).
+      expect(find.text('Emergency Quick Actions'), findsOneWidget);
+      expect(find.text('SOS'), findsOneWidget);
+      expect(find.text('Call for Emergency Help'), findsOneWidget);
+      expect(find.byType(SosRippleButton), findsNothing);
+
+      // Tapping the Home Screen SOS button navigates to the dedicated Emergency SOS screen.
+      final homeSosBtn = find.text('SOS');
+      await tester.ensureVisible(homeSosBtn);
+      await tester.tap(homeSosBtn);
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.byType(SosEmergencyScreen), findsOneWidget);
       expect(find.byType(SosRippleButton), findsOneWidget);
       expect(find.text('Emergency distress beacon'), findsOneWidget);
       expect(find.text('Target jurisdiction: Chiplun Taluka'), findsOneWidget);
@@ -308,14 +322,14 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      // Step 2: Existing confirmation dialog appears.
+      // Confirmation dialog appears.
       expect(find.text('Confirm Emergency SOS'), findsOneWidget);
       await tester.tap(find.text('Confirm & Send SOS'));
       for (var i = 0; i < 4; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      // Step 4-6: Immediate sending state, disabled button, NEVER premature success.
+      // Immediate sending state, disabled button, NEVER premature success.
       expect(find.text('Sending Emergency Alert...'), findsWidgets);
       expect(find.text('Sending...'), findsOneWidget);
       expect(find.text('SOS Alert Sent Successfully'), findsNothing);
@@ -329,12 +343,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(sosPostCount, 1);
 
-      // Fresh GPS fix from dashboard init is reused immediately without blocking
-      // SOS dispatch; trigger a slow refresh on subsequent calls to verify.
-      final postSosBeforeSlowGps = sosPostCount;
-      expect(postSosBeforeSlowGps, 1);
-
-      // Step 7: Complete backend confirmation -> now success state appears.
+      // Complete backend confirmation -> now success state appears.
       sosCompleter.complete(
         http.Response(
           jsonEncode({
@@ -348,25 +357,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      expect(find.text('SOS Alert Sent Successfully'), findsWidgets);
-      expect(find.text('EOC Reference: SOS-901'), findsOneWidget);
-
-      // Dedicated screen link still navigates cleanly to SosEmergencyScreen.
-      final detailsLink = find.text('Situation Details & Helplines');
-      await tester.ensureVisible(detailsLink);
-      await tester.tap(detailsLink);
-      for (var i = 0; i < 8; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
-      expect(find.byType(SosEmergencyScreen), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byType(SosEmergencyScreen),
-          matching: find.byType(SosRippleButton),
-        ),
-        findsOneWidget,
-      );
       expect(find.text('SOS Confirmed by EOC (Ref: SOS-901)'), findsOneWidget);
+      expect(find.text('SOS Alert Sent Successfully'), findsWidgets);
     },
   );
 

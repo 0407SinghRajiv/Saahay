@@ -430,7 +430,8 @@ class SahaayApiService {
         '/weather/$encoded',
         queryParameters: refresh ? {'refresh': 'true'} : null,
       );
-      if (data is! Map<String, dynamic>) {
+      if (data is! Map<String, dynamic> ||
+          data['current'] is! Map<String, dynamic>) {
         throw const SahaayApiException('Unexpected weather response format.');
       }
       return TalukaWeather.fromJson(data);
@@ -495,7 +496,10 @@ class SahaayApiService {
     final coord = GeoUtils.findTaluka(taluka);
     final raw = await _fetchRawOpenMeteo(coord);
 
-    final current = (raw['current'] as Map<String, dynamic>?) ?? const {};
+    final current = raw['current'];
+    if (current is! Map<String, dynamic> || current['temperature_2m'] == null) {
+      throw const SahaayApiException('Unexpected Open-Meteo format.');
+    }
     final daily = (raw['daily'] as Map<String, dynamic>?) ?? const {};
     final hourly = (raw['hourly'] as Map<String, dynamic>?) ?? const {};
 
@@ -642,7 +646,10 @@ class SahaayApiService {
       '/river-telemetry/$encoded',
       queryParameters: query.isEmpty ? null : query,
     );
-    if (data is! Map<String, dynamic>) {
+    if (data is! Map<String, dynamic> ||
+        (!data.containsKey('current_peak_discharge') &&
+            !data.containsKey('current_status') &&
+            !data.containsKey('river_basin'))) {
       throw const SahaayApiException('Unexpected river telemetry format.');
     }
     return RiverTelemetry.fromJson(data);

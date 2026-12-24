@@ -475,6 +475,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await tester.tap(find.text('Flood / Waterlogging'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Continue'));
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+
       await tester.enterText(find.byType(TextFormField).at(0), 'Road washout');
       await tester.enterText(find.byType(TextFormField).at(1), 'Near bridge');
       await tester.enterText(find.byType(TextFormField).at(2), 'Edge collapsed after rain');
@@ -578,6 +584,12 @@ void main() {
       await tester.tap(find.text('Open Report'));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.text('Flood / Waterlogging'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Continue'));
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+
       await tester.ensureVisible(find.text('Capture Photo'));
       await tester.tap(find.text('Capture Photo'));
       await tester.pump();
@@ -648,6 +660,12 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Flood / Waterlogging'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Continue'));
+      await tester.tap(find.text('Continue'));
       await tester.pumpAndSettle();
 
       await tester.enterText(find.byType(TextFormField).at(0), 'Drain overflow');

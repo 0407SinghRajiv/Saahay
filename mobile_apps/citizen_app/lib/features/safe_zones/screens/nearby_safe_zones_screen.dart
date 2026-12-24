@@ -138,12 +138,12 @@ class _NearbySafeZonesScreenState extends State<NearbySafeZonesScreen> {
                 children: [
                   OfflineSyncBanner(
                     networkStatus: provider.networkStatus,
+                    backendAvailability: provider.backendAvailability,
                     isSyncing: provider.isBackgroundSyncing,
                     pendingCount: provider.pendingSyncCount,
                     failedCount: provider.failedSyncCount,
-                    lastSyncAt:
-                        provider.sheltersSyncedAt ?? provider.lastSyncAt,
-                    isShowingCachedData: provider.isSheltersCached,
+                    lastSyncAt: provider.sheltersSyncedAt,
+                    isShowingCachedData: false,
                     onRetrySync: () => provider.loadShelters(force: true),
                   ),
                   SyncTimestampChip(

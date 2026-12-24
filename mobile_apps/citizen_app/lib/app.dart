@@ -272,9 +272,7 @@ class _AuthLifecycleWatcherState extends State<_AuthLifecycleWatcher> {
         if (!mounted) return;
         context.read<AuthProvider>().refreshSessionIfNeeded();
         final citizen = context.read<CitizenAppProvider>();
-        if (citizen.pendingSyncCount > 0) {
-          unawaited(citizen.syncPendingNow());
-        }
+        unawaited(citizen.handleAppResumed());
       },
     );
   }

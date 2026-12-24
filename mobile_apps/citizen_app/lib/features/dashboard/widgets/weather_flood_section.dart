@@ -27,6 +27,9 @@ class WeatherAndFloodSection extends StatefulWidget {
     required this.floodRiskError,
     required this.onRetryWeather,
     required this.onRetryFlood,
+    this.riverHistoryState,
+    this.riverHistoryError,
+    this.isRiverDischargeCached = false,
     this.isOfflineSession = false,
     this.onConfigureServer,
     this.clock,
@@ -39,6 +42,9 @@ class WeatherAndFloodSection extends StatefulWidget {
   final DataLoadState floodRiskState;
   final CombinedFloodRisk? floodRisk;
   final String? floodRiskError;
+  final DataLoadState? riverHistoryState;
+  final String? riverHistoryError;
+  final bool isRiverDischargeCached;
   final VoidCallback onRetryWeather;
   final VoidCallback onRetryFlood;
   final bool isOfflineSession;
@@ -161,9 +167,10 @@ class _WeatherAndFloodSectionState extends State<WeatherAndFloodSection> {
   @override
   Widget build(BuildContext context) {
     final hasAnyTimeoutOrNetworkError =
-        (widget.weatherState == DataLoadState.error && widget.weather == null) ||
+        (widget.weatherState == DataLoadState.error && widget.weather == null) &&
             (widget.floodRiskState == DataLoadState.error &&
-                (widget.floodRisk == null || !widget.floodRisk!.hasAnyData));
+                (widget.floodRisk == null ||
+                    !widget.floodRisk!.hasReliableAssessment));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -174,6 +181,8 @@ class _WeatherAndFloodSectionState extends State<WeatherAndFloodSection> {
           weather: widget.weather,
           weatherError: widget.weatherError,
           riverTelemetry: widget.floodRisk?.riverTelemetry,
+          isRiverDischargeCached:
+              widget.isRiverDischargeCached || (widget.floodRisk?.isCached ?? false),
           isOfflineSession: widget.isOfflineSession,
           clock: widget.clock,
           onRetryWeather: widget.onRetryWeather,
@@ -187,7 +196,8 @@ class _WeatherAndFloodSectionState extends State<WeatherAndFloodSection> {
           isOfflineSession: widget.isOfflineSession,
           clock: widget.clock,
           onRetryFlood: widget.onRetryFlood,
-          onTapDetails: widget.floodRisk != null && widget.floodRisk!.hasAnyData
+          onTapDetails: widget.floodRisk != null &&
+                  widget.floodRisk!.hasReliableAssessment
               ? () => _showRiverDetailsSheet(
                     context,
                     widget.floodRisk!,
@@ -198,7 +208,8 @@ class _WeatherAndFloodSectionState extends State<WeatherAndFloodSection> {
         const SizedBox(height: 12),
         _RiverLevelTrendCard(
           taluka: widget.taluka,
-          floodRiskState: widget.floodRiskState,
+          historyState: widget.riverHistoryState ?? widget.floodRiskState,
+          historyError: widget.riverHistoryError,
           river: widget.floodRisk?.riverTelemetry,
           trendWindow: _trendWindow,
           onSelectWindow: (w) => setState(() => _trendWindow = w),
@@ -242,6 +253,7 @@ class _WeatherHeroCard extends StatelessWidget {
     required this.weather,
     required this.weatherError,
     required this.riverTelemetry,
+    required this.isRiverDischargeCached,
     required this.isOfflineSession,
     required this.onRetryWeather,
     this.clock,
@@ -252,6 +264,7 @@ class _WeatherHeroCard extends StatelessWidget {
   final TalukaWeather? weather;
   final String? weatherError;
   final RiverTelemetry? riverTelemetry;
+  final bool isRiverDischargeCached;
   final bool isOfflineSession;
   final VoidCallback onRetryWeather;
   final DateTime Function()? clock;
@@ -294,7 +307,10 @@ class _WeatherHeroCard extends StatelessWidget {
           children: [
             _buildWeatherBody(context),
             const SizedBox(height: 14),
-            _RiverThresholdsStrip(riverTelemetry: riverTelemetry),
+            _RiverThresholdsStrip(
+              riverTelemetry: riverTelemetry,
+              isCached: isRiverDischargeCached,
+            ),
           ],
         ),
       ),
@@ -317,12 +333,16 @@ class _WeatherHeroCard extends StatelessWidget {
               ),
             ),
             SizedBox(width: 12),
-            Text(
-              'Loading weather data...',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w500,
+            Flexible(
+              child: Text(
+                'Loading weather data...',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
           ],
@@ -667,9 +687,13 @@ class _HeroMetricColumn extends StatelessWidget {
 }
 
 class _RiverThresholdsStrip extends StatelessWidget {
-  const _RiverThresholdsStrip({required this.riverTelemetry});
+  const _RiverThresholdsStrip({
+    required this.riverTelemetry,
+    this.isCached = false,
+  });
 
   final RiverTelemetry? riverTelemetry;
+  final bool isCached;
 
   @override
   Widget build(BuildContext context) {
@@ -884,7 +908,7 @@ class _FloodMonitoringCard extends StatelessWidget {
       );
     }
 
-    if (floodRisk == null || !floodRisk!.hasAnyData) {
+    if (floodRisk == null || !floodRisk!.hasReliableAssessment) {
       return Container(
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
@@ -1119,7 +1143,8 @@ class _FloodMonitoringCard extends StatelessWidget {
 class _RiverLevelTrendCard extends StatelessWidget {
   const _RiverLevelTrendCard({
     required this.taluka,
-    required this.floodRiskState,
+    required this.historyState,
+    required this.historyError,
     required this.river,
     required this.trendWindow,
     required this.onSelectWindow,
@@ -1127,7 +1152,8 @@ class _RiverLevelTrendCard extends StatelessWidget {
   });
 
   final String taluka;
-  final DataLoadState floodRiskState;
+  final DataLoadState historyState;
+  final String? historyError;
   final RiverTelemetry? river;
   final _TrendWindow trendWindow;
   final ValueChanged<_TrendWindow> onSelectWindow;
@@ -1239,7 +1265,7 @@ class _RiverLevelTrendCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          if (floodRiskState == DataLoadState.loading && river == null)
+          if (historyState == DataLoadState.loading && river == null)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 28),
               child: Center(
@@ -1270,13 +1296,17 @@ class _RiverLevelTrendCard extends StatelessWidget {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      is6h
-                          ? 'No 6-hour river observations recorded yet for $taluka. Real readings populate without synthetic interpolation.'
-                          : 'Historical 7-day river observations are currently unavailable for $taluka.',
+                      historyState == DataLoadState.error
+                          ? (is6h
+                              ? 'Unable to load 6-hour river observations for $taluka.'
+                              : 'Unable to load 7-day river observations for $taluka.')
+                          : (is6h
+                              ? 'No 6-hour river observations recorded yet for $taluka. Real readings populate without synthetic interpolation.'
+                              : 'Historical 7-day river observations are currently unavailable for $taluka.'),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                  if (floodRiskState == DataLoadState.error)
+                  if (historyState == DataLoadState.error)
                     TextButton(
                       onPressed: onRetry,
                       child: const Text('Retry'),

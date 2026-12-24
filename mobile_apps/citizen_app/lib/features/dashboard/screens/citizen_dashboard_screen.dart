@@ -16,7 +16,6 @@ import '../../../services/location_service.dart';
 import '../../../widgets/offline_sync_banner.dart';
 import '../../../widgets/status_badge.dart';
 import '../../safety_tips/screens/safety_tips_screen.dart';
-import '../../sos/widgets/sos_widgets.dart';
 import '../widgets/active_alerts_section.dart';
 import '../widgets/quick_actions_section.dart';
 import '../widgets/safety_tips_section.dart';
@@ -161,40 +160,6 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
     );
   }
 
-  Future<void> _confirmAndSendSosFromHome(
-    BuildContext context,
-    CitizenAppProvider provider,
-  ) async {
-    if (provider.sosDeliveryStatus == SosDeliveryStatus.sending) return;
-
-    // Warm up sleeping backend while citizen reviews the confirmation dialog.
-    provider.warmUpBackendForSos();
-
-    final taluka = provider.selectedTaluka;
-    final eocLabel = provider.isRatnagiriDistrict
-        ? '$taluka / District EOC'
-        : 'Emergency Operations Center';
-    final locationDisplay = provider.locationLabel?.isNotEmpty == true
-        ? provider.locationLabel!
-        : '$taluka, Maharashtra';
-
-    final confirmed = await showSosConfirmationDialog(
-      context: context,
-      eocLabel: eocLabel,
-      emergencyType: 'Flood / Water Trapped',
-      peopleCount: 1,
-      locationDisplay: locationDisplay,
-    );
-
-    if (!confirmed || !mounted) return;
-
-    await provider.submitSosEmergency(
-      emergencyType: 'Flood / Water Trapped',
-      peopleCount: 1,
-      notes: '',
-    );
-  }
-
   Future<void> _showServerConfigDialog(
     BuildContext context,
     CitizenAppProvider provider,
@@ -306,10 +271,8 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                         isSyncing: provider.isBackgroundSyncing,
                         pendingCount: provider.pendingSyncCount,
                         failedCount: provider.failedSyncCount,
-                        lastSyncAt: provider.lastSyncAt,
-                        isShowingCachedData: provider.isOffline &&
-                            (provider.weather != null ||
-                                provider.floodRisk != null),
+                        lastSyncAt: provider.dashboardLastSyncAt,
+                        isShowingCachedData: false,
                         onRetrySync: () {
                           if (provider.pendingSyncCount > 0 ||
                               provider.failedSyncCount > 0) {
@@ -327,6 +290,9 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                         floodRiskState: provider.floodRiskState,
                         floodRisk: provider.floodRisk,
                         floodRiskError: provider.floodRiskError,
+                        riverHistoryState: provider.riverHistoryState,
+                        riverHistoryError: provider.riverHistoryError,
+                        isRiverDischargeCached: provider.isRiverDischargeCached,
                         isOfflineSession:
                             auth.isOfflineSession || provider.isOffline,
                         clock: widget.clock,
@@ -363,19 +329,6 @@ class _CitizenDashboardScreenState extends State<CitizenDashboardScreen> {
                         helplineSubtitle: provider.isRatnagiriDistrict
                             ? '24x7 ${provider.selectedTaluka}, District EOC & National Helplines'
                             : '24x7 National & State Emergency Helplines',
-                        taluka: provider.selectedTaluka,
-                        currentLat: provider.currentLat,
-                        currentLong: provider.currentLong,
-                        sosDeliveryStatus: provider.sosDeliveryStatus,
-                        lastSosId: provider.lastSosId,
-                        lastSosLocationSummary: provider.lastSosLocationSummary,
-                        lastSosError: provider.lastSosError,
-                        enableRipple: provider.currentTabIndex == 0,
-                        onTriggerSos: () =>
-                            _confirmAndSendSosFromHome(context, provider),
-                        onRetrySos: () => provider.pendingSosOps.isNotEmpty
-                            ? provider.syncPendingNow()
-                            : _confirmAndSendSosFromHome(context, provider),
                         onOpenSos: () =>
                             Navigator.of(context).pushNamed(AppRoutes.sos),
                         onOpenReportIncident: () => provider.setTabIndex(2),

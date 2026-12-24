@@ -554,6 +554,13 @@ void main() {
       expect(find.text('Verified by Authority'), findsOneWidget);
       expect(find.textContaining('PWD crew dispatched'), findsOneWidget);
 
+      // Select Flood / Waterlogging card and continue to incident details form
+      await tester.tap(find.text('Flood / Waterlogging'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Continue'));
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+
       // Fill required fields
       await tester.enterText(
         find.byType(TextFormField).at(0),

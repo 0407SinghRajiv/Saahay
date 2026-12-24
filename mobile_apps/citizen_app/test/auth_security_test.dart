@@ -428,12 +428,6 @@ void main() {
       () {
     setUp(() {
       SharedPreferences.setMockInitialValues({});
-      final binding = TestWidgetsFlutterBinding.ensureInitialized();
-      binding.platformDispatcher.accessibilityFeaturesTestValue =
-          const FakeAccessibilityFeatures(disableAnimations: true);
-      addTearDown(
-        binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
-      );
     });
     testWidgets('unauthenticated user is blocked from protected /home route',
         (WidgetTester tester) async {
